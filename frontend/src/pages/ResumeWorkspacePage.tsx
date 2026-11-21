@@ -340,6 +340,11 @@ export function ResumeWorkspacePage({
   const [draggedPaneId, setDraggedPaneId] = useState<CanvasPaneId | null>(null);
   const [dropTargetPaneId, setDropTargetPaneId] = useState<CanvasPaneId | null>(null);
   const [isResizing, setIsResizing] = useState(false);
+  const [focusedPaneId, setFocusedPaneId] = useState<CanvasPaneId>('structured');
+  const [activeResizePair, setActiveResizePair] = useState<{
+    leftId: CanvasPaneId;
+    rightId: CanvasPaneId;
+  } | null>(null);
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<{
@@ -489,6 +494,7 @@ export function ResumeWorkspacePage({
       expandedPixelWidth,
     };
     setIsResizing(true);
+    setActiveResizePair({ leftId, rightId });
     e.currentTarget.setPointerCapture(e.pointerId);
   };
 
@@ -512,6 +518,7 @@ export function ResumeWorkspacePage({
     if (!resizeRef.current) return;
     resizeRef.current = null;
     setIsResizing(false);
+    setActiveResizePair(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -1199,12 +1206,16 @@ export function ResumeWorkspacePage({
           }
 
           const isLastVisible = expandedCount <= 1;
+          const isSplitterDragging =
+            activeResizePair?.leftId === prevExpandedId && activeResizePair?.rightId === paneId;
+          const isDragGlowRight = activeResizePair?.leftId === paneId;
+          const isDragGlowLeft = activeResizePair?.rightId === paneId;
 
           return (
             <div key={paneId} className="canvas-slot-fragment" style={{ flex: `${paneWeights[paneId]} 1 0%` }}>
               {prevExpandedId ? (
                 <div
-                  className="canvas-splitter"
+                  className={`canvas-splitter ${isSplitterDragging ? 'is-dragging' : ''}`}
                   role="separator"
                   aria-orientation="vertical"
                   title="拖拽调节宽度，双击均分"
@@ -1214,15 +1225,21 @@ export function ResumeWorkspacePage({
                   onPointerCancel={handleSplitterPointerUp}
                   onDoubleClick={() => handleSplitterDoubleClick(prevExpandedId!, paneId)}
                 >
-                  <span className="splitter-grip" aria-hidden="true" />
+                  <span className="splitter-knob" aria-hidden="true">↔</span>
                 </div>
               ) : null}
 
               <section
                 className={`canvas-pane ${paneId === 'preview' ? 'pane-doc' : ''} ${
-                  draggedPaneId === paneId ? 'is-dragging' : ''
-                } ${dropTargetPaneId === paneId ? 'is-drop-target' : ''}`}
+                  focusedPaneId === paneId ? 'is-focused' : ''
+                } ${isDragGlowRight ? 'is-drag-glow-right' : ''} ${
+                  isDragGlowLeft ? 'is-drag-glow-left' : ''
+                } ${draggedPaneId === paneId ? 'is-dragging' : ''} ${
+                  dropTargetPaneId === paneId ? 'is-drop-target' : ''
+                }`}
                 aria-label={PANE_LABEL[paneId]}
+                onMouseDown={() => setFocusedPaneId(paneId)}
+                onFocusCapture={() => setFocusedPaneId(paneId)}
                 onDragOver={(e) => {
                   if (!draggedPaneId || draggedPaneId === paneId) return;
                   e.preventDefault();
@@ -1255,6 +1272,7 @@ export function ResumeWorkspacePage({
                 >
                   <div className="canvas-pane-title-group">
                     <GripVertical size={14} className="pane-drag-grip" aria-hidden="true" />
+                    <span className="pane-focus-dot" aria-hidden="true" />
                     {paneId === 'preview' ? <FileText size={14} className="pane-title-icon" aria-hidden="true" /> : null}
                     <span className="canvas-pane-title">{PANE_LABEL[paneId]}</span>
                   </div>
