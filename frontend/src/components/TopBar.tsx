@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Copy,
   Download,
@@ -53,6 +53,23 @@ export function TopBar({
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [copyNotice, setCopyNotice] = useState('');
   const menusRef = useRef<HTMLDivElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const tabBtnRefs = useRef<Partial<Record<NavTab, HTMLButtonElement | null>>>({});
+  const [sliderStyle, setSliderStyle] = useState({ left: 0, width: 0, ready: false });
+
+  useLayoutEffect(() => {
+    const syncSlider = () => {
+      const btn = tabBtnRefs.current[activeTab];
+      if (!btn) return;
+      setSliderStyle({ left: btn.offsetLeft, width: btn.offsetWidth, ready: true });
+    };
+    syncSlider();
+    const navEl = navRef.current;
+    if (!navEl) return;
+    const ro = new ResizeObserver(syncSlider);
+    ro.observe(navEl);
+    return () => ro.disconnect();
+  }, [activeTab, mistakeCount]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -99,10 +116,22 @@ export function TopBar({
           <span className="brand-name">OfferSpec</span>
         </button>
 
-        <nav className="nav-tabs" aria-label="主功能导航">
+        <nav ref={navRef} className="nav-tabs" aria-label="主功能导航">
+          <span
+            className="nav-pill-slider"
+            style={{
+              left: `${sliderStyle.left}px`,
+              width: `${sliderStyle.width}px`,
+              opacity: sliderStyle.ready ? 1 : 0,
+            }}
+            aria-hidden="true"
+          />
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
+              ref={(el) => {
+                tabBtnRefs.current[item.id] = el;
+              }}
               type="button"
               className={`nav-tab ${activeTab === item.id ? 'is-active' : ''}`}
               onClick={() => onSelectTab(item.id)}

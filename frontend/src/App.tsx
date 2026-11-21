@@ -1037,7 +1037,17 @@ export function App() {
   }, [importModalState.target]);
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      data-active-tab={activeTab}
+      data-strict-exam={isStrictSessionActive ? 'true' : undefined}
+    >
+      {/* 全局底层环境微光（随主导航 Tab 平滑迁移色温与焦点） */}
+      <div className="ambient-mesh" aria-hidden="true">
+        <span className="ambient-orb ambient-orb-primary" />
+        <span className="ambient-orb ambient-orb-secondary" />
+      </div>
+
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
