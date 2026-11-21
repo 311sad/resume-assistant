@@ -3536,6 +3536,111 @@ body,
   border: none;
 }
 
+/* ==========================================================================
+   三栏靶向联动高光（悬停右侧诊断卡 -> 左/中两栏同步呼吸发光 + 斜向扫光）
+   ========================================================================== */
+
+@keyframes targetSheenSweep {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(120%);
+  }
+}
+
+@keyframes targetAppliedFlash {
+  0% {
+    box-shadow: 0 0 0 0 oklch(74% 0.14 156 / 0.72);
+    border-color: oklch(76% 0.14 156 / 0.9);
+  }
+  45% {
+    box-shadow:
+      0 0 0 3px oklch(74% 0.14 156 / 0.25),
+      0 0 28px -2px oklch(72% 0.15 156 / 0.55);
+    background-color: oklch(30% 0.06 156 / 0.24);
+  }
+  100% {
+    box-shadow: none;
+  }
+}
+
+.diff-entry {
+  transition:
+    border-color 180ms var(--ease-out),
+    background-color 180ms var(--ease-out),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms var(--ease-out);
+}
+
+.diff-entry:hover {
+  border-color: oklch(74% 0.12 274 / 0.65);
+  box-shadow: 0 10px 24px -10px oklch(62% 0.14 274 / 0.42);
+  transform: translateX(-2px);
+}
+
+.entry-card,
+.basic-info-row,
+.sheet-entry,
+.sheet-skill-row,
+.sheet-meta-item,
+.sheet-name {
+  position: relative;
+  transition:
+    border-color 220ms var(--ease-out),
+    box-shadow 240ms var(--ease-out),
+    background-color 220ms var(--ease-out),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.entry-card.is-target-lit,
+.basic-info-row.is-target-lit,
+.sheet-entry.is-target-lit,
+.sheet-skill-row.is-target-lit,
+.sheet-meta-item.is-target-lit,
+.sheet-name.is-target-lit {
+  border-color: oklch(76% 0.13 274 / 0.85) !important;
+  background-color: oklch(32% 0.06 274 / 0.22);
+  border-radius: 8px;
+  box-shadow:
+    0 0 0 2px oklch(74% 0.12 274 / 0.22),
+    0 0 24px -4px oklch(66% 0.15 274 / 0.52);
+  overflow: hidden;
+}
+
+.sheet-entry.is-target-lit,
+.sheet-skill-row.is-target-lit {
+  padding: 6px 8px;
+  margin-inline: -8px;
+}
+
+.entry-card.is-target-lit::after,
+.basic-info-row.is-target-lit::after,
+.sheet-entry.is-target-lit::after,
+.sheet-skill-row.is-target-lit::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    oklch(86% 0.08 274 / 0.18) 50%,
+    transparent 78%
+  );
+  animation: targetSheenSweep 680ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  pointer-events: none;
+}
+
+.entry-card.is-applied-flash,
+.basic-info-row.is-applied-flash,
+.sheet-entry.is-applied-flash,
+.sheet-skill-row.is-applied-flash,
+.sheet-meta-item.is-applied-flash,
+.sheet-name.is-applied-flash {
+  border-radius: 8px;
+  animation: targetAppliedFlash 850ms var(--ease-out) both;
+}
+
 @media (max-width: 72rem) {
   .workspace-canvas-host {
     padding-left: 12px;
@@ -3561,6 +3666,12 @@ body,
   .arc-laser-connector,
   .arc-preview-popover,
   .popover-a4-sheet::after,
+  .entry-card.is-target-lit::after,
+  .basic-info-row.is-target-lit::after,
+  .sheet-entry.is-target-lit::after,
+  .sheet-skill-row.is-target-lit::after,
+  .entry-card.is-applied-flash,
+  .sheet-entry.is-applied-flash,
   .canvas-slot-fragment,
   .canvas-pane,
   .module-swap-animate {

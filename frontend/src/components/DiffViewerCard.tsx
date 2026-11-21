@@ -10,6 +10,8 @@ interface DiffViewerCardProps {
   onAccept: (suggestionId: string) => void;
   onEdit: (suggestionId: string, values: Record<string, string>) => void;
   onReject: (suggestionId: string) => void;
+  /** 悬停卡片时通知工作台联动高亮左侧结构化条目与中间预览条目 */
+  onHoverTarget?: (itemId: string | null) => void;
   /** 常驻助手「经历深挖」整理出的草稿，作为微调初值注入 */
   assistantDraft?: string;
   draftFieldKey?: string;
@@ -97,6 +99,7 @@ export function DiffViewerCard({
   onAccept,
   onEdit,
   onReject,
+  onHoverTarget,
   assistantDraft,
   draftFieldKey,
   currentValues,
@@ -122,7 +125,11 @@ export function DiffViewerCard({
   };
 
   return (
-    <article className={`diff-entry ${resolved ? 'is-muted' : ''}`}>
+    <article
+      className={`diff-entry ${resolved ? 'is-muted' : ''}`}
+      onMouseEnter={() => onHoverTarget?.(suggestion.itemId)}
+      onMouseLeave={() => onHoverTarget?.(null)}
+    >
       <div className="diff-entry-top">
         <div className="toolbar-group">
           <span className="diff-section-name">

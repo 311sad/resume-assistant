@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { fieldDiffView } from '../domain/diff';
 import {
   CORE_MODULE_ORDER,
@@ -14,6 +15,8 @@ interface ResumeTemplatePreviewProps {
   modules: ResumeModules;
   /** 传入对比基准版本时，直接在简历模板上以红删绿增呈现两版差异 */
   baselineModules?: ResumeModules | null;
+  highlightedItemId?: string | null;
+  flashedItemId?: string | null;
 }
 
 /** 模板内字段级行内 Diff（中文按字、英文按词） */
@@ -212,8 +215,27 @@ function activeEntriesOf(modules: ResumeModules | null | undefined, key: ResumeM
   return (state?.entries ?? []).filter(hasEntryContent);
 }
 
-export function ResumeTemplatePreview({ modules, baselineModules }: ResumeTemplatePreviewProps) {
+export function ResumeTemplatePreview({
+  modules,
+  baselineModules,
+  highlightedItemId = null,
+  flashedItemId = null,
+}: ResumeTemplatePreviewProps) {
+  const sheetRef = useRef<HTMLDivElement>(null);
   const comparing = Boolean(baselineModules);
+
+  useEffect(() => {
+    if (!highlightedItemId || !sheetRef.current) return;
+    const el = sheetRef.current.querySelector<HTMLElement>(
+      `[data-entry-id="${CSS.escape(highlightedItemId)}"]`,
+    );
+    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [highlightedItemId]);
+
+  const linkCls = (id?: string) => {
+    if (!id) return '';
+    return `${highlightedItemId === id ? ' is-target-lit' : ''}${flashedItemId === id ? ' is-applied-flash' : ''}`;
+  };
 
   // 1. 基础信息
   const currBasic = activeEntriesOf(modules, 'basic_info');
@@ -247,12 +269,12 @@ export function ResumeTemplatePreview({ modules, baselineModules }: ResumeTempla
   }
 
   return (
-    <div className="resume-sheet" aria-label={comparing ? '简历模板版本对比' : '简历模板'}>
+    <div ref={sheetRef} className="resume-sheet" aria-label={comparing ? '简历模板版本对比' : '简历模板'}>
       {namePair || metaPairs.length > 0 ? (
         <header className="sheet-header" data-module-key="basic_info">
           {namePair ? (
             <h1
-              className={`sheet-name ${namePair.status === 'removed' ? 'sheet-diff-del' : namePair.status === 'added' ? 'sheet-diff-add' : ''}`}
+              className={`sheet-name ${namePair.status === 'removed' ? 'sheet-diff-del' : namePair.status === 'added' ? 'sheet-diff-add' : ''}${linkCls(namePair.curr?.id ?? namePair.base?.id)}`}
               data-entry-id={namePair.curr?.id ?? namePair.base?.id}
             >
               <DiffText
@@ -281,7 +303,7 @@ export function ResumeTemplatePreview({ modules, baselineModules }: ResumeTempla
                   <span
                     key={pair.id}
                     data-entry-id={active.id}
-                    className={`sheet-meta-item ${statusCls}`}
+                    className={`sheet-meta-item ${statusCls}${linkCls(active.id)}`}
                   >
                     {label ? <span className="sheet-meta-label">{label}：</span> : null}
                     {pair.status === 'removed' ? (
@@ -314,11 +336,11 @@ export function ResumeTemplatePreview({ modules, baselineModules }: ResumeTempla
                 const bf = pair.base?.fields;
                 const isChanged = comparing && pair.status === 'changed';
                 const statusClass =
-                  pair.status === 'added'
+                  (pair.status === 'added'
                     ? 'is-added'
                     : pair.status === 'removed'
                       ? 'is-removed'
-                      : '';
+                      : '') + linkCls(entry.id);
 
                 if (moduleKey === 'education') {
                   const school = (f.school ?? '').trim();

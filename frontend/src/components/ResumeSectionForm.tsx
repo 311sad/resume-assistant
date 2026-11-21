@@ -23,6 +23,8 @@ interface ResumeSectionFormProps {
   modules: ResumeModules;
   onChange: (next: ResumeModules) => void;
   touchedItemIds?: string[];
+  highlightedItemId?: string | null;
+  flashedItemId?: string | null;
 }
 
 /** 将换行字符串拆成可编辑的子点数组（保留空行以支持“新增空子点”后立即输入） */
@@ -39,10 +41,21 @@ export function ResumeSectionForm({
   modules,
   onChange,
   touchedItemIds = [],
+  highlightedItemId = null,
+  flashedItemId = null,
 }: ResumeSectionFormProps) {
   const [customLabel, setCustomLabel] = useState('');
   const [managerOpen, setManagerOpen] = useState(false);
   const managerRef = useRef<HTMLDivElement>(null);
+  const formRootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!highlightedItemId || !formRootRef.current) return;
+    const target = formRootRef.current.querySelector<HTMLElement>(
+      `[data-editor-entry-id="${CSS.escape(highlightedItemId)}"]`,
+    );
+    target?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [highlightedItemId]);
 
   const coreKeys = CORE_MODULE_ORDER.map((k) => CORE_MODULES.find((d) => d.key === k)!);
   const poolKeys = POOL_MODULE_ORDER.map((k) => POOL_MODULES.find((d) => d.key === k)!);
@@ -85,7 +98,7 @@ export function ResumeSectionForm({
   };
 
   return (
-    <div className="module-editor">
+    <div className="module-editor" ref={formRootRef}>
       <div className="module-nav-bar" aria-label="简历模块导航与管理">
         <nav className="module-anchor-strip" aria-label="已启用模块快速跳转">
           {ordered.map((state) => {
@@ -287,7 +300,13 @@ export function ResumeSectionForm({
             {isBasic && state.entries.length > 0 ? (
               <div className="basic-info-list">
                 {state.entries.map((entry, index) => (
-                  <div key={entry.id} className="basic-info-row">
+                  <div
+                    key={entry.id}
+                    data-editor-entry-id={entry.id}
+                    className={`basic-info-row ${highlightedItemId === entry.id ? 'is-target-lit' : ''} ${
+                      flashedItemId === entry.id ? 'is-applied-flash' : ''
+                    }`}
+                  >
                     <input
                       className="input"
                       style={{ width: 120, flexShrink: 0 }}
@@ -326,7 +345,10 @@ export function ResumeSectionForm({
               state.entries.map((entry, index) => (
                 <article
                   key={entry.id}
-                  className={`entry-card ${touched.has(entry.id) ? 'is-flagged' : ''}`}
+                  data-editor-entry-id={entry.id}
+                  className={`entry-card ${touched.has(entry.id) ? 'is-flagged' : ''} ${
+                    highlightedItemId === entry.id ? 'is-target-lit' : ''
+                  } ${flashedItemId === entry.id ? 'is-applied-flash' : ''}`}
                 >
                   {def.multiple || touched.has(entry.id) ? (
                     <div className="entry-head">

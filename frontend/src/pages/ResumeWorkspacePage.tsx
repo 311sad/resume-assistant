@@ -352,11 +352,28 @@ export function ResumeWorkspacePage({
     expandedPixelWidth: number;
   } | null>(null);
 
-  /* ---------------- 模块内部状态 ---------------- */
+  /* ---------------- 模块内部状态与三栏靶向联动状态 ---------------- */
   const [previewMode, setPreviewMode] = useState<'rich' | 'md'>('rich');
   const [compareMode, setCompareMode] = useState(false);
   const [baselineId, setBaselineId] = useState(versions[0]?.id ?? '');
   const [jdExpanded, setJdExpanded] = useState(false);
+  const [linkedItemId, setLinkedItemId] = useState<string | null>(null);
+  const [flashedItemId, setFlashedItemId] = useState<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+
+  const handleApplySuggestionWithFlash = (
+    suggestionId: string,
+    mode: 'accepted' | 'edited',
+    values?: Record<string, string>,
+  ) => {
+    const target = suggestions.find((s) => s.id === suggestionId);
+    onApplySuggestion(suggestionId, mode, values);
+    if (target?.itemId) {
+      setFlashedItemId(target.itemId);
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => setFlashedItemId(null), 900);
+    }
+  };
 
   useEffect(() => {
     setBaselineId(versions[0]?.id ?? '');
@@ -629,6 +646,8 @@ export function ResumeWorkspacePage({
             modules={modules}
             onChange={onUpdateActiveModules}
             touchedItemIds={[...flaggedItemIds]}
+            highlightedItemId={linkedItemId}
+            flashedItemId={flashedItemId}
           />
         </div>
       );
@@ -645,10 +664,19 @@ export function ResumeWorkspacePage({
                 </span>
                 <span className="meta-mono">{activeVersion?.changeSummary}</span>
               </div>
-              <ResumeTemplatePreview modules={modules} baselineModules={baseline?.modules ?? null} />
+              <ResumeTemplatePreview
+                modules={modules}
+                baselineModules={baseline?.modules ?? null}
+                highlightedItemId={linkedItemId}
+                flashedItemId={flashedItemId}
+              />
             </div>
           ) : previewMode === 'rich' ? (
-            <ResumeTemplatePreview modules={modules} />
+            <ResumeTemplatePreview
+              modules={modules}
+              highlightedItemId={linkedItemId}
+              flashedItemId={flashedItemId}
+            />
           ) : (
             <DualModeMdEditor
               value={activeVersion?.contentMd ?? ''}
@@ -814,8 +842,9 @@ export function ResumeWorkspacePage({
                 suggestion={item}
                 useExemplarRag={useExemplarRag}
                 currentValues={modules ? findEntryFields(modules, item.itemId) : undefined}
-                onAccept={(id) => onApplySuggestion(id, 'accepted')}
-                onEdit={(id, values) => onApplySuggestion(id, 'edited', values)}
+                onHoverTarget={setLinkedItemId}
+                onAccept={(id) => handleApplySuggestionWithFlash(id, 'accepted')}
+                onEdit={(id, values) => handleApplySuggestionWithFlash(id, 'edited', values)}
                 onReject={onRejectSuggestion}
                 assistantDraft={assistantDraft?.suggestionId === item.id ? assistantDraft.text : undefined}
                 draftFieldKey={assistantDraft?.suggestionId === item.id ? assistantDraft.fieldKey : undefined}
