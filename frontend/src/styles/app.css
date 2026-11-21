@@ -3833,80 +3833,107 @@ body,
   animation: moduleSwapIn 200ms var(--ease-out) both;
 }
 
-/* 分析顶部归属声明与 JD 选择栏 */
-.analysis-identity-bar {
+/* 单一目标 JD 胶囊舱：有内容 = JD 靶向模式，无内容 = 通用基准 */
+.jd-capsule {
+  margin-bottom: var(--space-sm);
+  border-radius: 11px;
+  border: var(--rule-hair) solid var(--color-rule-strong);
+  background: oklch(17.5% 0.016 268 / 0.72);
+  overflow: hidden;
+  transition:
+    border-color 240ms var(--ease-out),
+    background 240ms var(--ease-out),
+    box-shadow 240ms var(--ease-out);
+}
+
+.jd-capsule.has-jd {
+  border-color: oklch(72% 0.14 156 / 0.45);
+  background: linear-gradient(
+    135deg,
+    oklch(24% 0.045 156 / 0.34) 0%,
+    oklch(17.5% 0.016 268 / 0.78) 65%
+  );
+  box-shadow: 0 0 22px -8px oklch(66% 0.14 156 / 0.28);
+}
+
+.jd-capsule-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 8px;
-  padding: 8px 10px;
-  margin-bottom: var(--space-sm);
-  border-radius: var(--radius-control);
-  background: var(--color-paper-2);
-  border: var(--rule-hair) solid var(--color-rule-strong);
+  padding: 7px 10px;
 }
 
-.analysis-identity-main {
+.jd-capsule-title-btn {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
-/* 诊断基准控制组：模式分段 + 目标 JD + 就地新建同处一条轨道 */
-.analysis-basis {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-  margin-bottom: var(--space-md);
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: var(--rule-hair) solid var(--color-rule);
-  background: oklch(18.5% 0.016 268 / 0.68);
+.jd-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-muted);
+  flex-shrink: 0;
+  transition: background-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
 }
 
-.analysis-basis-row {
+.jd-capsule.has-jd .jd-status-dot {
+  background: var(--color-success);
+  box-shadow: 0 0 10px oklch(74% 0.14 156 / 0.85);
+}
+
+.jd-capsule-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-ink);
+  flex-shrink: 0;
+}
+
+.jd-capsule-summary {
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jd-capsule.has-jd .jd-capsule-summary {
+  color: var(--color-success);
+  font-weight: 500;
+}
+
+.jd-capsule-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-xs);
+  gap: 5px;
+  flex-shrink: 0;
 }
 
-.analysis-basis .seg-item {
-  height: 30px;
-  padding-inline: var(--space-sm);
-  font-size: var(--text-md);
+.jd-preset-select {
+  max-width: 156px;
 }
 
-.analysis-basis .seg-item.is-active {
-  background: var(--color-accent-soft);
-  box-shadow: inset 0 0 0 var(--rule-hair) var(--color-accent-border);
-  color: var(--color-ink);
+.jd-clear-btn {
+  width: 28px;
+  padding-inline: 0;
+  color: var(--color-muted);
 }
 
-.analysis-basis .btn-compact {
-  height: 30px;
-  font-size: var(--text-sm);
-  gap: 6px;
-}
-
-.analysis-basis-select {
-  flex: 1 1 200px;
-  min-width: 168px;
-  max-width: 340px;
-  height: 30px;
-  font-size: var(--text-sm);
-}
-
-.analysis-basis .btn.is-lit {
-  border-color: var(--color-accent-border);
-  background: var(--color-accent-soft);
-  color: var(--color-ink);
-}
-
-.analysis-basis-create {
-  margin-left: auto;
+.jd-clear-btn:hover {
+  color: var(--color-danger);
+  border-color: oklch(68% 0.15 22 / 0.45);
+  background: oklch(30% 0.07 22 / 0.25);
 }
 
 .basis-caret {
@@ -3920,7 +3947,7 @@ body,
 @keyframes basisDrawerIn {
   from {
     opacity: 0;
-    transform: translateY(-6px);
+    transform: translateY(-4px);
   }
   to {
     opacity: 1;
@@ -3928,29 +3955,18 @@ body,
   }
 }
 
-.analysis-basis .jd-drawer-inline {
-  padding-left: var(--space-sm);
-  border-left: 2px solid var(--color-accent-border);
-  animation: basisDrawerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.jd-capsule-body {
+  padding: 0 10px 10px;
+  border-top: var(--rule-hair) solid oklch(48% 0.03 268 / 0.28);
+  padding-top: 8px;
+  animation: basisDrawerIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.basis-new-head {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-xs);
-  margin-bottom: var(--space-xs);
-}
-
-.basis-new-actions {
-  justify-content: flex-end;
-  gap: var(--space-xs);
-}
-
-.jd-drawer-inline {
-  margin-bottom: var(--space-md);
-  padding: 0;
-  background: transparent;
-  border: none;
+.jd-capsule-textarea {
+  min-height: 68px;
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  background: oklch(12.5% 0.014 268 / 0.78);
 }
 
 /* ==========================================================================
@@ -4150,6 +4166,23 @@ body,
 
 .radial-gauge.is-warn .radial-gauge-value {
   color: var(--color-warn);
+}
+
+.radial-gauge.is-standby {
+  opacity: 0.56;
+  transition: opacity 260ms var(--ease-out);
+}
+
+.radial-gauge.is-standby .gauge-outer-ticks {
+  stroke: oklch(52% 0.02 268 / 0.25);
+}
+
+.radial-gauge.is-standby .gauge-progress {
+  stroke: var(--color-muted);
+}
+
+.radial-gauge.is-standby .radial-gauge-value {
+  color: var(--color-muted);
 }
 
 .radial-gauge-meta {
@@ -4484,7 +4517,8 @@ body,
   .canvas-pane.is-scanning .gauge-outer-ticks,
   .canvas-pane.is-scanning .analysis-holo-scanline,
   .gauge-progress,
-  .analysis-basis .jd-drawer-inline,
+  .jd-capsule,
+  .jd-capsule-body,
   .basis-caret,
   .module-swap-animate {
     animation: none !important;

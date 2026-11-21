@@ -114,9 +114,10 @@
   - 悬停右侧建议卡时，两侧目标条目自动 `scrollIntoView({ behavior: 'smooth', block: 'nearest' })`，并叠加 `.is-target-lit`（呼吸靛紫边框 + `115deg` 斜向高光扫掠）；
   - 采纳变更瞬间触发 `.is-applied-flash`（`850ms` 翠绿全息涟漪闪烁）。
 
-### 5. 顶栏流体滑块与同心圆环仪表
-- **顶栏导航（`.nav-tabs`）**：使用共享绝对定位 `.nav-pill-slider` 配合 `useLayoutEffect + ResizeObserver` 同步 `offsetLeft / offsetWidth`，切换页面时产生弹性滑行 + 底部激光下划线。
-- **指标可视化（`RadialScoreGauge`）**：关键健康度指标（如结构基准分、JD 匹配覆盖率）优先使用直径 `46px` 的 SVG 同心圆环仪表（外圈虚线陀螺仪刻度 + 内圈进度弧 + 居中 `tabular-nums` 数值），配合分析触发时的自上而下全息扫描线（`.analysis-holo-scanline`）。
+### 5. 三段式居中顶栏与内容驱动诊断舱
+- **顶栏三段式对称布局（`.topbar`）**：采用 `grid-template-columns: 1fr auto 1fr`，左翼锚定品牌字标、中枢绝对居中安放全圆角熏黑毛玻璃悬浮胶囊导航岛（`.nav-tabs` + `.nav-pill-slider` 配合 `useLayoutEffect + ResizeObserver` 弹性滑行）、右翼收敛用户画像与工具入口（不重复摆放与边缘半圆重叠的助手开关）。
+- **内容即模式（Content-Driven JD Capsule）**：分析诊断区取消显式“通用诊断 / 按 JD 诊断”分段切换器与重复归属声明条，统一收口为单一 `.jd-capsule`——**文本框有内容即自动激活 JD 靶向模式，清空或留空即自动退回通用基准**。
+- **指标可视化（`RadialScoreGauge`）**：关键健康度指标（如结构基准分、JD 匹配度）使用直径 `46px` 的 SVG 同心圆环仪表（外圈虚线陀螺仪刻度 + 内圈进度弧 + 居中 `tabular-nums` 数值）；未填写 JD 时第二个环规以置灰待机态（`.is-standby`，显示 `--`）常驻维持双环排版稳定，配合分析触发时的自上而下全息扫描线（`.analysis-holo-scanline`）。
 
 ---
 

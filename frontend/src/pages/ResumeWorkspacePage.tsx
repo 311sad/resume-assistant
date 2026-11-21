@@ -2,6 +2,7 @@ import { PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState
 import {
   ArrowLeft,
   ArrowRight,
+  BookmarkPlus,
   Check,
   ChevronRight,
   Code2,
@@ -87,8 +88,12 @@ interface ResumeWorkspacePageProps {
   onRejectSuggestion: (suggestionId: string) => void;
   targetJds: TargetJd[];
   activeJdId: string;
-  onSelectJd: (id: string) => void;
-  onUpdateJdContent: (jdId: string, contentMd: string) => void;
+  activeJd: TargetJd | null;
+  jdContent: string;
+  onSelectJdPreset: (id: string) => void;
+  onChangeJdContent: (contentMd: string) => void;
+  onClearJd: () => void;
+  onSaveAdhocJd: () => void;
   onOpenImportVersion: () => void;
   assistantDraft?: AssistantDraft | null;
 }
@@ -161,8 +166,12 @@ export function ResumeWorkspacePage({
   onRejectSuggestion,
   targetJds,
   activeJdId,
-  onSelectJd,
-  onUpdateJdContent,
+  activeJd,
+  jdContent,
+  onSelectJdPreset,
+  onChangeJdContent,
+  onClearJd,
+  onSaveAdhocJd,
   onOpenImportVersion,
   assistantDraft,
 }: ResumeWorkspacePageProps) {
@@ -361,7 +370,7 @@ export function ResumeWorkspacePage({
   const [previewMode, setPreviewMode] = useState<'rich' | 'md'>('rich');
   const [compareMode, setCompareMode] = useState(false);
   const [baselineId, setBaselineId] = useState(versions[0]?.id ?? '');
-  const [jdExpanded, setJdExpanded] = useState(false);
+  const [jdExpanded, setJdExpanded] = useState(true);
   const [linkedItemId, setLinkedItemId] = useState<string | null>(null);
   const [flashedItemId, setFlashedItemId] = useState<string | null>(null);
   const [scanPulse, setScanPulse] = useState(false);
@@ -399,7 +408,7 @@ export function ResumeWorkspacePage({
   const activeVersion = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
   const modules = activeVersion?.modules;
   const baseline = versions.find((v) => v.id === baselineId) ?? versions[0];
-  const activeJd = targetJds.find((j) => j.id === activeJdId) ?? null;
+  const hasJd = analysisMode === 'jd_targeted' && activeJd !== null;
 
   const pending = suggestions.filter((s) => s.status === 'pending');
   const riskCount = pending.filter((s) => s.riskWarnings.length > 0).length;
@@ -417,26 +426,17 @@ export function ResumeWorkspacePage({
   }, [modules, signals]);
 
   const macroSummary = useMemo(() => {
-    const stageText = persona.configured ? persona.stage : '默认校招/实习基准';
-    const bits: string[] = [`阶段基准【${stageText}】`];
+    const bits: string[] = [];
+    const stageText = persona.configured ? persona.stage : '校招/实习基准';
     bits.push(
-      `已启用 ${CORE_MODULE_ORDER.filter((k) => isModuleEnabled(modules, k)).length}/${
+      `${stageText} · ${CORE_MODULE_ORDER.filter((k) => isModuleEnabled(modules, k)).length}/${
         CORE_MODULE_ORDER.length
-      } 个核心模块，共 ${countEntries(modules)} 条结构化条目`,
+      } 模块 · ${countEntries(modules)} 条目`,
     );
-    if (analysisMode === 'jd_targeted' && activeJd) {
-      bits.push(`JD「${activeJd.title}」关键词覆盖率 ${jdMatch.score}%，缺口 ${jdMatch.missing.length} 项`);
-    } else {
-      bits.push('当前按无 JD 通用结构基准诊断');
-    }
-    if (placeholderTotal) bits.push(`${placeholderTotal} 处 [待补充真实数值] 需回填可验证数据`);
-    bits.push(
-      signals.length
-        ? `结构缺口：${signals.slice(0, 3).join('；')}`
-        : '模块结构与必填字段完整，进入分块表达与量化维度审校',
-    );
-    return `${bits.join('；')}。`;
-  }, [activeJd, analysisMode, jdMatch.missing.length, jdMatch.score, modules, persona, placeholderTotal, signals]);
+    if (placeholderTotal) bits.push(`${placeholderTotal} 处待补充真实数值`);
+    if (signals.length) bits.push(`缺口：${signals.slice(0, 3).join('；')}`);
+    return bits.join(' · ');
+  }, [modules, persona, placeholderTotal, signals]);
 
   const flaggedItemIds = new Set(pending.map((s) => s.itemId));
   const expandedCount = paneOrder.filter((id) => !collapsedPanes[id]).length;
@@ -712,88 +712,102 @@ export function ResumeWorkspacePage({
       );
     }
 
-    /* 分析诊断模块 */
+    /* 分析诊断模块：单一目标 JD 内容驱动（有内容 = JD 靶向，无内容 = 通用基准） */
     const snapshotTargetTitle = analysisSnapshot?.analyzedJdTitle ?? (activeJd ? activeJd.title : '通用基准诊断');
     const modeDiffersFromSnapshot =
       analysisSnapshot !== null && analysisSnapshot.analyzedJdId !== (activeJd?.id ?? '');
 
     return (
       <div key={`analysis-${activeResume.id}-${activeVersion?.id}`} className="pane-scroll module-swap-animate">
-        {/* 归属声明条：明确声明属于哪份简历的哪一个版本 + 当前分析模式 */}
-        <div className="analysis-identity-bar">
-          <div className="analysis-identity-main">
-            <span className="chip chip-accent">
-              {activeResume.title} · v{activeVersion?.versionNo}
-            </span>
-            <span className={`chip ${analysisMode === 'jd_targeted' ? 'chip-success' : ''}`}>
-              {analysisMode === 'jd_targeted' && activeJd ? `按 JD · ${activeJd.title}` : '通用诊断'}
-            </span>
-          </div>
-          {modeDiffersFromSnapshot ? (
-            <span className="meta-mono">当前结果基于「{snapshotTargetTitle}」</span>
-          ) : analysisSnapshot?.analyzedAt ? (
-            <span className="meta-mono">{analysisSnapshot.analyzedAt}</span>
-          ) : null}
-        </div>
+        {/* 单一目标 JD 胶囊舱：粘贴/选入即 JD 模式，清空/留空即通用基准 */}
+        <div className={`jd-capsule ${hasJd ? 'has-jd' : ''}`}>
+          <div className="jd-capsule-head">
+            <button
+              type="button"
+              className="jd-capsule-title-btn"
+              onClick={() => setJdExpanded((v) => !v)}
+              aria-expanded={jdExpanded}
+            >
+              <span className="jd-status-dot" aria-hidden="true" />
+              <span className="jd-capsule-label">目标 JD</span>
+              <span className="jd-capsule-summary" title={hasJd ? activeJd.title : '通用基准'}>
+                {hasJd ? activeJd.title : '通用基准'}
+              </span>
+            </button>
 
-        {/* 目标 JD 选择区（自动区分按 JD / 通用模式） */}
-        <div className="analysis-jd-bar">
-          <select
-            id="target-jd-select"
-            className="select select-compact"
-            aria-label="选择目标 JD（不选即走通用诊断）"
-            value={activeJdId}
-            onChange={(e) => onSelectJd(e.target.value)}
-          >
-            <option value="">无目标 JD（通用诊断）</option>
-            {targetJds.map((jd) => (
-              <option key={jd.id} value={jd.id}>
-                {jd.jobRole} · {jd.title}
-              </option>
-            ))}
-          </select>
-
-          {activeJd ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-compact btn-ghost"
-                onClick={() => setJdExpanded((v) => !v)}
-                aria-expanded={jdExpanded}
+            <div className="jd-capsule-actions">
+              <select
+                id="target-jd-select"
+                className="select select-compact jd-preset-select"
+                aria-label="选择目标 JD 预设"
+                value={activeJdId}
+                onChange={(e) => onSelectJdPreset(e.target.value)}
               >
-                {jdExpanded ? '收起 JD' : 'JD 正文'}
-              </button>
+                <option value="">通用基准</option>
+                {targetJds.map((jd) => (
+                  <option key={jd.id} value={jd.id}>
+                    {jd.jobRole} · {jd.title}
+                  </option>
+                ))}
+              </select>
+
+              {!activeJdId && hasJd ? (
+                <button
+                  type="button"
+                  className="btn btn-compact btn-ghost"
+                  onClick={onSaveAdhocJd}
+                  title="保存当前 JD 为预设"
+                >
+                  <BookmarkPlus size={13} aria-hidden="true" />
+                  <span>存预设</span>
+                </button>
+              ) : null}
+
+              {hasJd ? (
+                <button
+                  type="button"
+                  className="btn btn-compact btn-ghost jd-clear-btn"
+                  onClick={onClearJd}
+                  title="清空 JD"
+                  aria-label="清空 JD"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              ) : null}
+
               <button
                 type="button"
                 className="btn btn-compact btn-ghost btn-icon-only"
-                title="清除目标 JD，切换回通用诊断"
-                aria-label="清除目标 JD"
-                onClick={() => {
-                  onSelectJd('');
-                  setJdExpanded(false);
-                }}
+                onClick={() => setJdExpanded((v) => !v)}
+                aria-expanded={jdExpanded}
+                aria-label={jdExpanded ? '收起 JD 内容' : '展开 JD 内容'}
+                title={jdExpanded ? '收起' : '展开'}
               >
-                <X size={13} aria-hidden="true" />
+                <ChevronRight
+                  size={13}
+                  aria-hidden="true"
+                  className={`basis-caret ${jdExpanded ? 'is-open' : ''}`}
+                />
               </button>
-            </>
+            </div>
+          </div>
+
+          {jdExpanded ? (
+            <div className="jd-capsule-body">
+              <textarea
+                id="target-jd-input"
+                className="textarea jd-capsule-textarea"
+                rows={3}
+                aria-label="目标岗位 JD 内容"
+                placeholder="粘贴目标岗位 JD 原文…"
+                value={jdContent}
+                onChange={(e) => onChangeJdContent(e.target.value)}
+              />
+            </div>
           ) : null}
         </div>
 
-        {activeJd && jdExpanded ? (
-          <div className="jd-drawer jd-drawer-inline">
-            <textarea
-              id="target-jd-input"
-              className="textarea"
-              rows={4}
-              aria-label="目标岗位 JD 内容"
-              value={activeJd.contentMd}
-              placeholder="粘贴目标岗位 JD，系统按关键词覆盖率校验简历"
-              onChange={(e) => onUpdateJdContent(activeJd.id, e.target.value)}
-            />
-          </div>
-        ) : null}
-
-        {/* 阶段一：同心圆环仪表盘 + 整体宏观诊断 */}
+        {/* 阶段一：同心圆环仪表盘（结构基准 + JD 匹配/待机环） */}
         <div className="macro-plate">
           <div className="macro-gauge-deck">
             <div className="macro-gauge-pair">
@@ -803,15 +817,17 @@ export function ResumeWorkspacePage({
                 sublabel={`v${activeVersion?.versionNo ?? 1}`}
                 tone="accent"
               />
-              {analysisMode === 'jd_targeted' && activeJd ? (
-                <RadialScoreGauge
-                  value={jdMatch.score}
-                  suffix="%"
-                  label="JD 覆盖"
-                  sublabel={activeJd.jobRole || '目标岗'}
-                  tone={jdMatch.score >= 70 ? 'success' : 'warn'}
-                />
-              ) : null}
+              <RadialScoreGauge
+                value={hasJd ? jdMatch.score : 0}
+                suffix={hasJd ? '%' : ''}
+                displayText={hasJd ? undefined : '--'}
+                standby={!hasJd}
+                label="JD 匹配"
+                sublabel={
+                  hasJd ? `命中 ${jdMatch.matched.length} · 缺口 ${jdMatch.missing.length}` : '通用基准'
+                }
+                tone={!hasJd ? 'standby' : jdMatch.score >= 70 ? 'success' : 'warn'}
+              />
             </div>
             <div className="macro-gauge-stats">
               <div className="macro-stat-pill">
@@ -825,9 +841,9 @@ export function ResumeWorkspacePage({
             </div>
           </div>
 
-          <p className="macro-text">{macroSummary}</p>
+          {macroSummary ? <p className="macro-text">{macroSummary}</p> : null}
 
-          {analysisMode === 'jd_targeted' && activeJd ? (
+          {hasJd ? (
             <div className="tag-row">
               {jdMatch.matched.slice(0, 8).map((k) => (
                 <span key={k} className="chip chip-success">
@@ -846,6 +862,11 @@ export function ResumeWorkspacePage({
         {/* 阶段二：分块精细修改建议 */}
         <div className="list-head">
           <span className="list-head-title">分块修改建议</span>
+          {modeDiffersFromSnapshot ? (
+            <span className="meta-mono">基于「{snapshotTargetTitle}」</span>
+          ) : analysisSnapshot?.analyzedAt ? (
+            <span className="meta-mono">{analysisSnapshot.analyzedAt}</span>
+          ) : null}
         </div>
 
         {analysisNote ? <p className="pane-note">{analysisNote}</p> : null}
@@ -1360,22 +1381,26 @@ export function ResumeWorkspacePage({
 function RadialScoreGauge({
   value,
   suffix = '',
+  displayText,
+  standby = false,
   label,
   sublabel,
   tone = 'accent',
 }: {
   value: number;
   suffix?: string;
+  displayText?: string;
+  standby?: boolean;
   label: string;
   sublabel: string;
-  tone?: 'accent' | 'success' | 'warn';
+  tone?: 'accent' | 'success' | 'warn' | 'standby';
 }) {
-  const clamped = Math.max(0, Math.min(100, Math.round(value)));
+  const clamped = standby ? 0 : Math.max(0, Math.min(100, Math.round(value)));
   const r = 16.5;
   const circumference = Number((2 * Math.PI * r).toFixed(2));
   const offset = Number((circumference * (1 - clamped / 100)).toFixed(2));
   return (
-    <div className={`radial-gauge is-${tone}`}>
+    <div className={`radial-gauge is-${tone} ${standby ? 'is-standby' : ''}`}>
       <div className="radial-gauge-ring">
         <svg width="46" height="46" viewBox="0 0 46 46" aria-hidden="true">
           <circle className="gauge-outer-ticks" cx="23" cy="23" r="21" />
@@ -1390,8 +1415,7 @@ function RadialScoreGauge({
           />
         </svg>
         <span className="radial-gauge-value">
-          {clamped}
-          {suffix}
+          {displayText ?? `${clamped}${suffix}`}
         </span>
       </div>
       <div className="radial-gauge-meta">

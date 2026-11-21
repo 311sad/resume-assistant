@@ -153,9 +153,10 @@ export function App() {
   const [analyzing, setAnalyzing] = useState(false);
   const [assistantDraft, setAssistantDraft] = useState<AssistantDraft | null>(null);
 
-  // JD 资产（由用户自行引入，空字符串表示无目标 JD → 通用诊断模式）
+  // JD 资产（由用户自行引入，内容为空自动退回通用诊断模式）
   const [targetJds, setTargetJds] = useState<TargetJd[]>(INITIAL_TARGET_JDS);
   const [activeJdId, setActiveJdId] = useState(INITIAL_TARGET_JDS[0]?.id ?? '');
+  const [adHocJdText, setAdHocJdText] = useState('');
 
   // Knowledge assets state（面经集与面试记录按 clientId 本地持久化，在线时同步服务端）
   const [exemplars, setExemplars] = useState<ExemplarChunk[]>(() =>
@@ -322,7 +323,26 @@ export function App() {
     [versions, activeResume.activeVersionId],
   );
   const activeVersionId = activeVersion.id;
-  const activeJd = targetJds.find((jd) => jd.id === activeJdId) ?? null;
+  const selectedPresetJd = useMemo(
+    () => targetJds.find((jd) => jd.id === activeJdId) ?? null,
+    [targetJds, activeJdId],
+  );
+  const jdContent = selectedPresetJd ? selectedPresetJd.contentMd : adHocJdText;
+  const activeJd: TargetJd | null = useMemo(() => {
+    if (selectedPresetJd) {
+      return selectedPresetJd.contentMd.trim().length > 0 ? selectedPresetJd : null;
+    }
+    const trimmed = adHocJdText.trim();
+    if (!trimmed) return null;
+    const firstLine = trimmed.split(/\r?\n/)[0]?.trim() || '自定义目标 JD';
+    return {
+      id: 'jd:adhoc',
+      jobRole: persona.targetRole || '目标岗位',
+      title: firstLine.slice(0, 24),
+      contentMd: adHocJdText,
+      createdAt: '实时',
+    };
+  }, [selectedPresetJd, adHocJdText, persona.targetRole]);
   const analysisMode: AnalysisMode = activeJd ? 'jd_targeted' : 'general';
   const currentAnalysis = activeResume.analysisByVersion[activeVersionId] ?? null;
   const suggestions = currentAnalysis?.suggestions ?? [];
@@ -853,6 +873,32 @@ export function App() {
     }
   };
 
+  const handleSelectJdPreset = (jdId: string) => {
+    setActiveJdId(jdId);
+    setAdHocJdText('');
+  };
+
+  const handleChangeWorkspaceJdContent = (nextText: string) => {
+    if (selectedPresetJd) {
+      handleUpdateJdContent(selectedPresetJd.id, nextText);
+    } else {
+      setAdHocJdText(nextText);
+    }
+  };
+
+  const handleClearWorkspaceJd = () => {
+    setActiveJdId('');
+    setAdHocJdText('');
+  };
+
+  const handleSaveAdhocJd = () => {
+    const trimmed = adHocJdText.trim();
+    if (!trimmed) return;
+    const firstLine = trimmed.split(/\r?\n/)[0]?.trim() || '自定义目标 JD';
+    handleSaveJd(firstLine.slice(0, 28), adHocJdText, persona.targetRole || undefined);
+    setAdHocJdText('');
+  };
+
   const handleDeleteJd = (jdId: string) => {
     setTargetJds((prev) => {
       const next = prev.filter((jd) => jd.id !== jdId);
@@ -1123,9 +1169,12 @@ export function App() {
               onRejectSuggestion={handleRejectSuggestion}
               targetJds={targetJds}
               activeJdId={activeJdId}
-              onSelectJd={setActiveJdId}
-              onUpdateJdContent={handleUpdateJdContent}
-              onCreateJd={handleSaveJd}
+              activeJd={activeJd}
+              jdContent={jdContent}
+              onSelectJdPreset={handleSelectJdPreset}
+              onChangeJdContent={handleChangeWorkspaceJdContent}
+              onClearJd={handleClearWorkspaceJd}
+              onSaveAdhocJd={handleSaveAdhocJd}
               onOpenImportVersion={() => setImportModalState({ open: true, target: '个人简历' })}
               assistantDraft={assistantDraft}
             />
