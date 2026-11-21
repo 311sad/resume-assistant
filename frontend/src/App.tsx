@@ -1,0 +1,1055 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api, newOpId, probeBackend, streamCopilot } from './api/client';
+import { ModelConfigModal } from './components/ModelConfigModal';
+import { ImportPayload, MultimodalImportModal } from './components/MultimodalImportModal';
+import { AssistantDraft, ResumeWorkspacePage } from './pages/ResumeWorkspacePage';
+import { GUIDE_TEXT, PersistentCopilot } from './components/PersistentCopilot';
+import { TopBar } from './components/TopBar';
+import { applySuggestion, patchLabel } from './domain/diff';
+import { belongsToExemplarDoc, buildExemplarImportRows } from './domain/exemplarDocs';
+import { createEmptyCollection, createExperiencePost } from './domain/experienceCollection';
+import { currentQuestionIndex, markCopilotAssist } from './domain/interviewEngine';
+import { analyzeLocally } from './domain/localAnalysis';
+import { parseMarkdownToModules, renderResumeContentMd } from './domain/resumeModules';
+import {
+  claimOp,
+  clearOpLog,
+  deterministicOpId,
+  getOrCreateClientId,
+  hasStoredApiKeys,
+  readModelConfigRaw,
+  readWorkspaceJson,
+  resetClientId,
+  sessionOpId,
+  writeModelConfigRaw,
+  writeWorkspaceJson,
+} from './stores/workspace';
+import {
+  INITIAL_BAGU_CHUNKS,
+  INITIAL_DIFF_SUGGESTIONS,
+  INITIAL_EXEMPLARS,
+  INITIAL_INTERVIEW_QUESTIONS,
+  INITIAL_MISTAKES,
+  INITIAL_MODEL_CONFIG,
+  INITIAL_PERSONA,
+  INITIAL_RESUME_VERSIONS,
+  INITIAL_SESSION,
+  INITIAL_SKILLS,
+  INITIAL_TARGET_JDS,
+} from './data/mockSeed';
+import { EvaluationReviewPage } from './pages/EvaluationReviewPage';
+import { KnowledgeCenterPage } from './pages/KnowledgeCenterPage';
+import { MistakeBookPage } from './pages/MistakeBookPage';
+import { InterviewLaunchPreset, MockInterviewPage } from './pages/MockInterviewPage';
+import {
+  AnalysisMode,
+  BaguChunk,
+  CopilotMessage,
+  DiffSuggestion,
+  ExemplarChunk,
+  InterviewMode,
+  InterviewQuestionItem,
+  InterviewRecord,
+  InterviewSession,
+  InterviewSkill,
+  MistakeItem,
+  ModelConfigMap,
+  ModelStageKey,
+  NavTab,
+  ResumeModules,
+  ResumeVersion,
+  TargetJd,
+  UserPersona,
+} from './types';
+
+function readInitialTab(): NavTab {
+  const params = new URLSearchParams(window.location.search);
+  const t = params.get('tab');
+  if (t === 'resume' || t === 'knowledge' || t === 'interview' || t === 'evaluation' || t === 'mistakes') {
+    return t;
+  }
+  return 'resume';
+}
+
+function readInitialModelConfig(): ModelConfigMap {
+  const raw = readModelConfigRaw();
+  if (!raw) return INITIAL_MODEL_CONFIG;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ModelConfigMap>;
+    const next: ModelConfigMap = { ...INITIAL_MODEL_CONFIG };
+    for (const key of Object.keys(next) as ModelStageKey[]) {
+      const stored = parsed[key];
+      if (stored) next[key] = { ...next[key], ...stored };
+    }
+    return next;
+  } catch {
+    return INITIAL_MODEL_CONFIG;
+  }
+}
+
+export function App() {
+  const params = new URLSearchParams(window.location.search);
+  const initialExamParam = params.get('exam');
+  const initialModalParam = params.get('modal');
+
+  const [activeTab, setActiveTab] = useState<NavTab>(readInitialTab);
+  const [persona, setPersona] = useState<UserPersona>(INITIAL_PERSONA);
+  const [modelConfig, setModelConfig] = useState<ModelConfigMap>(readInitialModelConfig);
+  const [modelModalOpen, setModelModalOpen] = useState(initialModalParam === 'models');
+  const [copilotOpen, setCopilotOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 1152 : true,
+  );
+
+  // Resume state：六模块结构化字段为唯一真源，版本号由服务端生成
+  const [versions, setVersions] = useState<ResumeVersion[]>(INITIAL_RESUME_VERSIONS);
+  const [activeVersionId, setActiveVersionId] = useState(INITIAL_RESUME_VERSIONS[1].id);
+  const [suggestions, setSuggestions] = useState<DiffSuggestion[]>(INITIAL_DIFF_SUGGESTIONS);
+  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('jd_targeted');
+  const [useExemplarRag, setUseExemplarRag] = useState(true);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysisNote, setAnalysisNote] = useState('');
+  const [assistantDraft, setAssistantDraft] = useState<AssistantDraft | null>(null);
+
+  // JD 资产（由用户自行引入，分析与面试会话引用其 ID）
+  const [targetJds, setTargetJds] = useState<TargetJd[]>(INITIAL_TARGET_JDS);
+  const [activeJdId, setActiveJdId] = useState(INITIAL_TARGET_JDS[0]?.id ?? '');
+
+  // 匿名工作区身份：首访生成、本机保存，换设备可复制找回
+  const [clientId, setClientId] = useState(getOrCreateClientId);
+  const backendLiveRef = useRef(false);
+
+  // Knowledge assets state（面经集与面试记录按 clientId 本地持久化，在线时同步服务端）
+  const [exemplars, setExemplars] = useState<ExemplarChunk[]>(() =>
+    readWorkspaceJson<ExemplarChunk[]>(clientId, 'exemplars', INITIAL_EXEMPLARS),
+  );
+  const [skills, setSkills] = useState<InterviewSkill[]>(() =>
+    readWorkspaceJson<InterviewSkill[]>(clientId, 'collections', INITIAL_SKILLS),
+  );
+  const [baguChunks, setBaguChunks] = useState<BaguChunk[]>(INITIAL_BAGU_CHUNKS);
+  const [assetNote, setAssetNote] = useState('');
+
+  // Import modal state
+  const [importModalState, setImportModalState] = useState<{
+    open: boolean;
+    target: '个人简历' | '模范简历' | '大厂面经' | '八股文切片' | '目标JD';
+    collectionId?: string;
+  }>({
+    open: initialModalParam === 'import',
+    target: '个人简历',
+  });
+
+  // Mock interview state & saved records
+  const [interviewMode, setInterviewMode] = useState<InterviewMode>(
+    initialExamParam === 'practice' ? 'practice' : 'strict',
+  );
+  const [interviewRunning, setInterviewRunning] = useState(
+    initialExamParam === 'strict' || initialExamParam === 'practice',
+  );
+  const [interviewQuestions, setInterviewQuestions] = useState<InterviewQuestionItem[]>(
+    INITIAL_INTERVIEW_QUESTIONS,
+  );
+  const [interviewSession, setInterviewSession] = useState<InterviewSession | null>(INITIAL_SESSION);
+  const [interviewRecords, setInterviewRecords] = useState<InterviewRecord[]>(() =>
+    readWorkspaceJson<InterviewRecord[]>(clientId, 'interview_records', []),
+  );
+  const [activeRecordId, setActiveRecordId] = useState<string>('');
+  const [launchPreset, setLaunchPreset] = useState<InterviewLaunchPreset | null>(null);
+
+  // Mistake book state
+  const [mistakes, setMistakes] = useState<MistakeItem[]>(INITIAL_MISTAKES);
+
+  // Copilot messages
+  const [copilotMessages, setCopilotMessages] = useState<CopilotMessage[]>([
+    {
+      id: 'cp-1',
+      role: 'user',
+      content: '我当时只测过 50 篇实验室论文，没有线上百万级数据，这段指标怎么写才不虚？',
+    },
+    {
+      id: 'cp-2',
+      role: 'assistant',
+      content: '日常实习阶段面试官更看重评测意识而非数据体量。建议如实落到离线标注集：',
+      quote:
+        '基于 50 篇实验室论文构建 30 组人工标注问答对，验证 BM25 + 向量 RRF 相比纯向量在专有名词查询上的 Top-5 命中提升。',
+    },
+  ]);
+
+  useEffect(() => {
+    writeWorkspaceJson(clientId, 'exemplars', exemplars);
+  }, [clientId, exemplars]);
+
+  useEffect(() => {
+    writeWorkspaceJson(clientId, 'collections', skills);
+  }, [clientId, skills]);
+
+  useEffect(() => {
+    writeWorkspaceJson(clientId, 'interview_records', interviewRecords);
+  }, [clientId, interviewRecords]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', activeTab);
+    window.history.replaceState({}, '', url.toString());
+  }, [activeTab]);
+
+  // 后端在线时自动拉取真实数据（含 241 条八股种子）；离线时保持本地演示兜底
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const live = await probeBackend();
+      backendLiveRef.current = live;
+      if (!live || cancelled) return;
+
+      const [pRes, baguRes, exRes, skillRes, jdRes, mkRes] = await Promise.allSettled([
+        api.persona.get(),
+        api.knowledge.listBagu({ limit: 300 }),
+        api.knowledge.listExemplars(),
+        api.knowledge.listSkills(),
+        api.jds.list(),
+        api.mistakes.list(),
+      ]);
+      if (cancelled) return;
+
+      if (pRes.status === 'fulfilled' && pRes.value.persona) {
+        setPersona(pRes.value.persona);
+      }
+      if (baguRes.status === 'fulfilled' && baguRes.value.items.length > 0) {
+        setBaguChunks(baguRes.value.items);
+      }
+      if (exRes.status === 'fulfilled' && exRes.value.items.length > 0) {
+        setExemplars(exRes.value.items);
+      }
+      if (skillRes.status === 'fulfilled' && skillRes.value.items.length > 0) {
+        setSkills(
+          skillRes.value.items.map((item) => ({
+            ...item,
+            posts: Array.isArray(item.posts) ? item.posts : [],
+            skillGenerated: Boolean(item.skillGenerated),
+          })),
+        );
+      }
+      if (jdRes.status === 'fulfilled' && jdRes.value.items.length > 0) {
+        setTargetJds(jdRes.value.items);
+        setActiveJdId(jdRes.value.items[0].id);
+      }
+      if (mkRes.status === 'fulfilled' && mkRes.value.items.length > 0) {
+        setMistakes(mkRes.value.items as MistakeItem[]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [clientId]);
+
+  const handleUpdatePersona = (next: UserPersona) => {
+    setPersona(next);
+    if (!backendLiveRef.current) return;
+    if (!next.configured) {
+      void api.persona.clear().catch(() => undefined);
+    } else {
+      void api.persona.save(next, newOpId('persona')).catch(() => undefined);
+    }
+  };
+
+  const handleSaveModelConfig = (next: ModelConfigMap) => {
+    setModelConfig(next);
+    writeModelConfigRaw(JSON.stringify(next));
+  };
+
+  /** 清除本机 Key：只清 apiKey 明文，Base URL 与模型名保留 */
+  const handleClearStoredKeys = () => {
+    const cleared = Object.fromEntries(
+      Object.entries(modelConfig).map(([key, slot]) => [key, { ...slot, apiKey: '' }]),
+    ) as ModelConfigMap;
+    setModelConfig(cleared);
+    writeModelConfigRaw(JSON.stringify(cleared));
+  };
+
+  /** 六模块字段是唯一真源：结构变更后单向重算 content_md 渲染产物 */
+  const handleUpdateActiveModules = (next: ResumeModules) => {
+    setVersions((prev) =>
+      prev.map((v) =>
+        v.id === activeVersionId
+          ? { ...v, modules: next, contentMd: renderResumeContentMd(next), createdAt: '刚刚' }
+          : v,
+      ),
+    );
+  };
+
+  const appendVersion = (modules: ResumeModules, action: string, changeSummary: string) => {
+    // 版本号服务端算法为 MAX(version_no)+1，本地演示沿用同一取号方式
+    const nextNo = Math.max(...versions.map((v) => v.versionNo)) + 1;
+    const newVersion: ResumeVersion = {
+      id: `ver-${Date.now()}`,
+      versionNo: nextNo,
+      label: `v${nextNo} ${action}`,
+      createdAt: '刚刚',
+      changeSummary,
+      contentMd: renderResumeContentMd(modules),
+      modules,
+    };
+    setVersions((prev) => [...prev, newVersion]);
+    setActiveVersionId(newVersion.id);
+  };
+
+  const handleApplySuggestion = (
+    suggestionId: string,
+    mode: 'accepted' | 'edited',
+    values?: Record<string, string>,
+  ) => {
+    const target = suggestions.find((s) => s.id === suggestionId);
+    const currentVer = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
+    if (!target || !currentVer || target.status === 'rejected') return;
+
+    const nextModules = applySuggestion(currentVer.modules, target, mode, values);
+    if (renderResumeContentMd(nextModules) === currentVer.contentMd) {
+      setAnalysisNote(`字段内容与 v${currentVer.versionNo} 完全一致，未生成新版本`);
+      return;
+    }
+
+    const opId = sessionOpId('adopt', suggestionId, currentVer.id);
+    if (!claimOp(opId)) {
+      setAnalysisNote(`建议「${target.moduleLabel} / ${target.itemTitle}」的采纳已落库（op_id 幂等拦截），未重复生成新版本`);
+      return;
+    }
+
+    const action =
+      target.status !== 'pending' ? '再次微调' : mode === 'edited' ? '微调采纳' : '采纳修改';
+    appendVersion(
+      nextModules,
+      action,
+      `${action}：${target.moduleLabel} / ${target.itemTitle}（${patchLabel(target)}）`,
+    );
+    setSuggestions((prev) =>
+      prev.map((s) =>
+        s.id === suggestionId
+          ? {
+              ...s,
+              status: mode === 'edited' || s.status === 'edited' ? 'edited' : 'accepted',
+              editedValues: mode === 'edited' ? values : s.editedValues,
+            }
+          : s,
+      ),
+    );
+    if (assistantDraft?.suggestionId === suggestionId) setAssistantDraft(null);
+  };
+
+  const handleRejectSuggestion = (suggestionId: string) => {
+    setSuggestions((prev) => prev.map((s) => (s.id === suggestionId ? { ...s, status: 'rejected' } : s)));
+  };
+
+  /** 双阶分析：后端可用时走 /resumes/analyze，否则回落本地确定性诊断器 */
+  const handleReanalyze = () => {
+    const currentVer = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
+    if (!currentVer) return;
+    setAnalyzing(true);
+    const jd = targetJds.find((j) => j.id === activeJdId) ?? null;
+    const previous = suggestions;
+    window.setTimeout(() => {
+      const fresh = analyzeLocally({
+        modules: currentVer.modules,
+        persona,
+        jd,
+        exemplars,
+        analysisMode,
+        useExemplarRag,
+        previous,
+      });
+      const kept = previous.filter((s) => s.status !== 'pending' || !s.id.startsWith('local:'));
+      const keptIds = new Set(kept.map((s) => s.id));
+      const added = fresh.filter((s) => !keptIds.has(s.id));
+      setSuggestions([...kept, ...added]);
+      setAnalysisNote(
+        added.length
+          ? `本地诊断器新增 ${added.length} 条字段级建议（必填缺口 / 量化缺失 / 高风险虚词 / JD 考点）`
+          : '本轮未新增建议：上述四类字段级规则均已被现有建议覆盖，接入服务端后由模型输出全量分块诊断',
+      );
+      setAnalyzing(false);
+    }, 420);
+  };
+
+  const syncCollectionToBackend = (col: InterviewSkill) => {
+    if (!backendLiveRef.current) return;
+    void api.knowledge
+      .importSkills(
+        {
+          id: col.id,
+          name: col.name,
+          company: col.company,
+          jobRole: col.jobRole,
+          rawContentMd: col.rawExcerpt || col.posts.map((p) => p.contentMd).join('\n\n'),
+          posts: col.posts,
+          skillGenerated: col.skillGenerated,
+          skillUpdatedAt: col.skillUpdatedAt,
+          projectWeight: col.projectWeight,
+          baguWeight: col.baguWeight,
+          styleTone: col.styleTone,
+          followupRules: col.followupRules,
+          hotTopics: col.hotTopics,
+        },
+        newOpId('col'),
+      )
+      .catch(() => undefined);
+  };
+
+  const handleCreateCollection = (input: { name: string; company: string; jobRole: string }): string => {
+    const created = createEmptyCollection(input);
+    setSkills((prev) => [created, ...prev]);
+    syncCollectionToBackend(created);
+    setAssetNote(`已创建面经集「${created.name}」`);
+    return created.id;
+  };
+
+  const handleUpdateCollection = (next: InterviewSkill) => {
+    setSkills((prev) => prev.map((c) => (c.id === next.id ? next : c)));
+    syncCollectionToBackend(next);
+  };
+
+  const handleDeleteCollection = (id: string) => {
+    setSkills((prev) => prev.filter((c) => c.id !== id));
+    if (backendLiveRef.current) {
+      void api.knowledge.deleteSkill(id).catch(() => undefined);
+    }
+    setAssetNote('面经集已删除');
+  };
+
+  const handleConfirmImport = ({
+    markdown: md,
+    fileName,
+    jobRole,
+    title,
+    scannedPageCount,
+    imageDataUrl,
+  }: ImportPayload) => {
+    const role = jobRole || persona.targetRole || 'AI Agent 开发';
+    const scanSuffix = scannedPageCount ? `；${scannedPageCount} 页仍待视觉模型转写，当前正文不含该页内容` : '';
+
+    if (importModalState.target === '个人简历') {
+      // .md 校对确认后抽取为六模块结构化字段（解析失败整段落 extras，不静默丢内容）
+      appendVersion(
+        parseMarkdownToModules(md),
+        '导入',
+        `多模态导入 ${fileName}，已抽取为六模块结构化字段${scanSuffix}`,
+      );
+      return;
+    }
+
+    if (importModalState.target === '模范简历') {
+      const docTitle = title?.trim() || fileName.replace(/\.[^.]+$/, '') || '未命名模范简历';
+      const built = buildExemplarImportRows({
+        markdown: md,
+        docTitle,
+        jobRole: role,
+      });
+      setExemplars((prev) => [...built.allRows, ...prev]);
+      if (backendLiveRef.current) {
+        void api.knowledge.importExemplars({ items: built.allRows }, newOpId('ex')).catch(() => undefined);
+      }
+      setAssetNote(
+        built.chunks.length
+          ? `已导入整份模范简历「${docTitle}」（${role}），切出 ${built.chunks.length} 段项目/实习/工作经历用于 RAG 消费${scanSuffix}`
+          : `已保存整份模范简历「${docTitle}」（${role}），未识别到项目/实习/工作经历标题，暂不参与 RAG 切片消费${scanSuffix}`,
+      );
+      return;
+    }
+
+    if (importModalState.target === '八股文切片') {
+      if (backendLiveRef.current) {
+        void api.knowledge
+          .importBagu(
+            { job_role: role, source_doc: fileName, markdown: md, default_category: title || undefined },
+            newOpId('bagu'),
+          )
+          .then((res) => {
+            if (res.items?.length) setBaguChunks((prev) => [...res.items, ...prev]);
+            setAssetNote(`${fileName} 已由服务端整块入库 ${res.chunkCount} 条（${role}）${scanSuffix}`);
+          })
+          .catch((err: Error) => setAssetNote(`服务端导入失败：${err.message}`));
+        return;
+      }
+      // 代码围栏保护：防止代码块里的 # 注释误切
+      const lines = md.replace(/\r\n/g, '\n').split('\n');
+      let inFence = false;
+      let currentCategory = title || '新导入';
+      const chunks: BaguChunk[] = [];
+      let currentTitle = '';
+      let buffer: string[] = [];
+
+      const flush = () => {
+        const text = buffer.join('\n').trim();
+        if (currentTitle && text.length > 20) {
+          chunks.push({
+            id: `bg-${Date.now()}-${chunks.length}`,
+            jobRole: role,
+            category: currentCategory,
+            title: currentTitle.replace(/^Q\d+[：:.]\s*/i, '').slice(0, 80),
+            contentMd: text.slice(0, 8000),
+            sourceDoc: `${fileName}#q${chunks.length + 1}`,
+            storageKey: null,
+            embeddingReady: false,
+          });
+        }
+        currentTitle = '';
+        buffer = [];
+      };
+
+      for (const line of lines) {
+        if (/^ {0,3}(`{3,}|~{3,})/.test(line)) {
+          inFence = !inFence;
+          if (currentTitle) buffer.push(line);
+          continue;
+        }
+        if (!inFence) {
+          const h2 = line.match(/^##\s+(.+)$/);
+          if (h2) {
+            flush();
+            currentCategory = h2[1].replace(/^[一二三四五六七八九十百]+[、.．]\s*/, '').trim();
+            continue;
+          }
+          const h3 = line.match(/^###\s+(.+)$/);
+          if (h3) {
+            flush();
+            currentTitle = h3[1].trim();
+            buffer = [line];
+            continue;
+          }
+        }
+        if (currentTitle) buffer.push(line);
+      }
+      flush();
+
+      if (chunks.length) setBaguChunks((prev) => [...chunks, ...prev]);
+      setAssetNote(
+        chunks.length
+          ? `${fileName} 已切入 ${chunks.length} 条整块八股（${role}）${scanSuffix}`
+          : `${fileName} 未识别到题目分块，请使用 ## 分类 与 ### 题目结构`,
+      );
+      return;
+    }
+
+    if (importModalState.target === '大厂面经') {
+      const sourceType: 'image' | 'text' =
+        imageDataUrl || /\.(png|jpe?g|webp)$/i.test(fileName) ? 'image' : 'text';
+      const cleanedMd = sourceType === 'image' && md.startsWith('<!-- ') ? '' : md;
+      const post = createExperiencePost({
+        title: title?.trim() || fileName.replace(/\.[^.]+$/, '') || '未命名面经',
+        sourceType,
+        contentMd: cleanedMd,
+        imageDataUrl,
+      });
+
+      const targetId = importModalState.collectionId;
+      const existing = targetId ? skills.find((c) => c.id === targetId) : skills[0];
+
+      if (existing) {
+        const updated: InterviewSkill = {
+          ...existing,
+          posts: [post, ...existing.posts],
+        };
+        setSkills((prev) => prev.map((c) => (c.id === existing.id ? updated : c)));
+        syncCollectionToBackend(updated);
+        setAssetNote(
+          `已导入面经「${post.title}」到「${existing.name}」（提取 ${post.questions.length} 道原题）${scanSuffix}`,
+        );
+      } else {
+        const freshCol = createEmptyCollection({
+          name: title?.trim() || `${role}面经集`,
+          jobRole: role,
+        });
+        const updated: InterviewSkill = { ...freshCol, posts: [post] };
+        setSkills((prev) => [updated, ...prev]);
+        syncCollectionToBackend(updated);
+        setAssetNote(
+          `已自动创建面经集「${updated.name}」并导入面经（提取 ${post.questions.length} 道原题）${scanSuffix}`,
+        );
+      }
+      return;
+    }
+
+    handleSaveJd(title || fileName, md, role);
+    setAssetNote(
+      `${title || fileName} 已存为目标 JD 资产（岗位 ${role}），可在简历工作台按该 JD 做针对性诊断${scanSuffix}`,
+    );
+  };
+
+  const handleSaveJd = (title: string, contentMd: string, jobRole?: string) => {
+    const resolvedRole = jobRole || persona.targetRole || 'AI Agent 开发';
+    const created: TargetJd = {
+      id: `jd:${Date.now().toString(36)}`,
+      jobRole: resolvedRole,
+      title: title || '未命名 JD',
+      contentMd,
+      createdAt: '刚刚',
+    };
+    setTargetJds((prev) => [...prev, created]);
+    setActiveJdId(created.id);
+    if (backendLiveRef.current) {
+      void api.jds
+        .create({ title: created.title, job_role: resolvedRole, content_md: contentMd }, newOpId('jd'))
+        .then((res) => {
+          setTargetJds((prev) => prev.map((j) => (j.id === created.id ? res.item : j)));
+          setActiveJdId(res.item.id);
+        })
+        .catch(() => undefined);
+    }
+  };
+
+  const handleUpdateJdContent = (jdId: string, contentMd: string) => {
+    setTargetJds((prev) => prev.map((jd) => (jd.id === jdId ? { ...jd, contentMd } : jd)));
+    if (backendLiveRef.current) {
+      void api.jds.update(jdId, { content_md: contentMd }, newOpId('jd-upd')).catch(() => undefined);
+    }
+  };
+
+  const handleDeleteJd = (jdId: string) => {
+    setTargetJds((prev) => {
+      const next = prev.filter((jd) => jd.id !== jdId);
+      if (jdId === activeJdId) setActiveJdId(next[0]?.id ?? '');
+      return next;
+    });
+    if (backendLiveRef.current) {
+      void api.jds.remove(jdId, newOpId('jd-del')).catch(() => undefined);
+    }
+    setAssetNote('JD 资产已移除');
+  };
+
+  const handleResetClientId = () => {
+    setClientId(resetClientId());
+    clearOpLog();
+    setAssetNote('已换发新的工作区 ID：历史错题仍按旧 ID 保留，后续写入按新 ID 归属');
+  };
+
+  /** 导出本机演示数据：模型 Key 只导出「是否已存」标记，明文不落文件 */
+  const handleExportWorkspace = () => {
+    const payload = {
+      schema_version: 'offerspec-local-demo/v1',
+      exported_at: new Date().toISOString(),
+      client_id: clientId,
+      api_keys_stored: hasStoredApiKeys(),
+      persona,
+      versions,
+      suggestions,
+      exemplars,
+      skills,
+      baguChunks,
+      targetJds,
+      activeJdId,
+      interview: { mode: interviewMode, session: interviewSession, questions: interviewQuestions },
+      interviewRecords,
+      mistakes,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `offerspec-workspace-${clientId.slice(0, 8)}.json`;
+    a.click();
+    // 立即 revoke 会打断部分浏览器尚未开始的下载
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    setAssetNote(`已导出 ${payload.versions.length} 个简历版本、${payload.mistakes.length} 条错题（不含 API Key 明文）`);
+  };
+
+  const handleCommitMistakes = (
+    selectedIds: string[],
+    sourceQuestions: InterviewQuestionItem[] = interviewQuestions,
+    sourceSession: InterviewSession | null = interviewSession,
+  ) => {
+    const newItems: MistakeItem[] = [];
+    for (const qid of selectedIds) {
+      const q = sourceQuestions.find((item) => item.id === qid);
+      if (!q || !q.evalResult) continue;
+      // 确定性主键 mistake:{clientId}:{questionId}，重复提交命中同一行
+      const id = deterministicOpId('mistake', clientId, q.id);
+      if (mistakes.some((m) => m.id === id || m.mainQuestion === q.mainQuestion)) continue;
+      const bagu = baguChunks.find((b) => b.id === q.boundBaguChunkId);
+      const candAnswers = q.qaThread
+        .filter((t) => t.role === 'candidate')
+        .map((t) => t.content)
+        .join(' / ');
+      newItems.push({
+        id,
+        jobRole: sourceSession?.jobRole || persona.targetRole || 'AI Agent 开发',
+        skillName: q.sourceTrace.skillTopic,
+        mainQuestion: q.mainQuestion,
+        userAnswerSummary: q.isSkipped ? '练习模式已跳过本题' : candAnswers || '未作答',
+        deductionReasons: q.evalResult.missedPoints,
+        standardAnswerMd: q.evalResult.standardAnswerMd,
+        boundBaguChunkId: q.boundBaguChunkId,
+        baguSourceDoc: bagu?.sourceDoc ?? '内置八股切片库',
+        baguSourceQuote: q.evalResult.baguSourceQuote,
+        baguSnapshotMd: bagu?.contentMd ?? q.evalResult.standardAnswerMd,
+        score: q.isSkipped ? 0 : q.evalResult.score,
+        maxScore: q.evalResult.maxScore,
+        masteryStatus: 'unmastered',
+        practiceFlags: q.practiceFlags,
+        createdAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+      });
+    }
+    if (newItems.length > 0) {
+      setMistakes((prev) => [...newItems, ...prev]);
+      if (backendLiveRef.current) {
+        void api.mistakes
+          .commitBatch(
+            { items: newItems, question_ids: selectedIds, session_id: sourceSession?.id },
+            newOpId('mistakes'),
+          )
+          .catch(() => undefined);
+      }
+    }
+  };
+
+  const isStrictSessionActive =
+    interviewRunning && interviewMode === 'strict' && interviewSession?.status === 'in_progress';
+
+  const handleCopilotSend = (text: string) => {
+    const isStrictLocked = isStrictSessionActive;
+    const userMsg: CopilotMessage = { id: `u-${Date.now()}`, role: 'user', content: text };
+
+    if (backendLiveRef.current) {
+      const assistantId = `a-${Date.now()}`;
+      setCopilotMessages((prev) => [...prev, userMsg, { id: assistantId, role: 'assistant', content: '' }]);
+      void streamCopilot(
+        { message: text, context: { tab: activeTab, contextLabel, activeJdId, sessionId: interviewSession?.id } },
+        modelConfig,
+        {
+          onDelta: (delta) =>
+            setCopilotMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, content: `${m.content}${delta}` } : m)),
+            ),
+          onDone: () => undefined,
+          onLocked: (lockedMsg) =>
+            setCopilotMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, content: lockedMsg, locked: true } : m)),
+            ),
+          onError: (err) =>
+            setCopilotMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, content: `助手请求失败：${err.message}` } : m)),
+            ),
+        },
+        { interviewMode: isStrictLocked ? 'strict' : 'practice' },
+      );
+      return;
+    }
+
+    let reply: CopilotMessage;
+    if (text.includes('引导') || text.includes('怎么使用') || text.includes('怎么交卷')) {
+      reply = { id: `a-${Date.now()}`, role: 'assistant', content: GUIDE_TEXT };
+    } else if (isStrictLocked) {
+      reply = {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        content: '当前处于实战模式考场，专业知识答疑与八股检索已在服务端网关锁定。完成整场作答点击右上角「交卷并逐题批改」后，将自动解锁深度复盘答疑。',
+        locked: true,
+      };
+    } else if (activeTab === 'interview' && interviewMode === 'practice') {
+      const assistIdx = currentQuestionIndex(interviewQuestions);
+      const assistQ = interviewQuestions[assistIdx];
+      if (assistQ) {
+        setInterviewQuestions((prev) => markCopilotAssist(prev, assistQ.id, interviewMode));
+      }
+      reply = {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        content:
+          '练习模式伴学提示（本题已记入 practiceFlags：向助手求助过，复盘按练习态折价）：回答此题建议按三段展开，先讲业务/检索痛点（纯向量漏召精确专有名词），再讲融合公式原理（RRF 按名次融合避免分值量纲冲突），最后落到你自己的 30 组标注评测集验证方式。',
+      };
+    } else {
+      reply = {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        content: `已结合你当前的【${persona.configured ? `${persona.targetRole} / ${persona.stage}` : '默认基准'}】上下文分析：建议优先把项目中的容错护栏（如代码级追问轮次上限、JSON 校验失败兜底）写进简历，并在错题本里把安全边界这道题重练一遍。`,
+      };
+    }
+
+    setCopilotMessages((prev) => [...prev, userMsg, reply]);
+  };
+
+  const contextLabel =
+    activeTab === 'resume'
+      ? '简历 / 分块诊断'
+      : activeTab === 'knowledge'
+        ? '知识资产库'
+        : activeTab === 'interview'
+          ? interviewRunning
+            ? interviewMode === 'strict'
+              ? '考场锁定'
+              : '练习伴学'
+            : '面试配置'
+          : activeTab === 'evaluation'
+            ? '复盘溯源'
+            : '错题本';
+
+  const activeJd = targetJds.find((jd) => jd.id === activeJdId) ?? null;
+
+  /** 助手「一键填入简历」的落点：当前首条待决策建议的第一个补丁字段 */
+  const draftTarget = useMemo(() => {
+    const target = suggestions.find((s) => s.status === 'pending' && s.fieldPatches.length > 0);
+    if (!target) return null;
+    return {
+      suggestionId: target.id,
+      fieldKey: target.fieldPatches[0].fieldKey,
+      label: target.itemTitle || target.moduleLabel,
+    };
+  }, [suggestions]);
+
+  /** 导入弹窗的示例正文与默认文件名按资产类型给，避免拿简历样例去糊八股切片 */
+  const importSample = useMemo(() => {
+    switch (importModalState.target) {
+      case '八股文切片':
+        return {
+          fileName: 'AI_Agent_高频八股精选_2026.md',
+          md: INITIAL_BAGU_CHUNKS.slice(0, 2).map((b) => b.contentMd).join('\n\n'),
+        };
+      case '大厂面经':
+        return {
+          fileName: '字节_Agent实习一面面经.md',
+          md: [
+            '一面 50 分钟，前 30 分钟深挖项目，后 20 分钟考基础原理：',
+            '1. 你的 RAG 项目为什么采用 BM25 + 向量混合检索，RRF 里的常数 k 怎么选？',
+            '2. 如何防止多步 Agent 工具调用陷入死循环，超时和失败怎么兜底？',
+            '3. RAG 系统出现幻觉时，怎么定位是检索召回问题还是模型生成问题？',
+            '4. Function Calling 的底层执行链路和 JSON Schema 校验失败怎么处理？',
+          ].join('\n'),
+        };
+      case '目标JD':
+        return { fileName: '目标JD_粘贴文本.md', md: INITIAL_TARGET_JDS[0]?.contentMd ?? '' };
+      case '模范简历':
+        return { fileName: '学长高分范本.md', md: INITIAL_RESUME_VERSIONS[1].contentMd };
+      default:
+        return { fileName: '扫描件简历_AI_Agent.pdf', md: INITIAL_RESUME_VERSIONS[1].contentMd };
+    }
+  }, [importModalState.target]);
+
+  return (
+    <div className="app-shell">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        persona={persona}
+        onUpdatePersona={handleUpdatePersona}
+        mistakeCount={mistakes.filter((m) => m.masteryStatus === 'unmastered').length}
+        clientId={clientId}
+        onResetClientId={handleResetClientId}
+        onExportWorkspace={handleExportWorkspace}
+        copilotOpen={copilotOpen}
+        onToggleCopilot={() => setCopilotOpen((v) => !v)}
+        onOpenModelConfig={() => setModelModalOpen(true)}
+      />
+
+      <div className={`body-grid ${copilotOpen ? '' : 'is-copilot-closed'}`}>
+        <main className="main-stage">
+          {activeTab === 'resume' ? (
+            <ResumeWorkspacePage
+              persona={persona}
+              versions={versions}
+              activeVersionId={activeVersionId}
+              onSelectVersion={setActiveVersionId}
+              onUpdateActiveModules={handleUpdateActiveModules}
+              suggestions={suggestions}
+              analysisMode={analysisMode}
+              onChangeAnalysisMode={setAnalysisMode}
+              useExemplarRag={useExemplarRag}
+              onChangeUseExemplarRag={setUseExemplarRag}
+              onReanalyze={handleReanalyze}
+              analyzing={analyzing}
+              analysisNote={analysisNote}
+              onApplySuggestion={handleApplySuggestion}
+              onRejectSuggestion={handleRejectSuggestion}
+              targetJds={targetJds}
+              activeJdId={activeJdId}
+              onSelectJd={setActiveJdId}
+              onUpdateJdContent={handleUpdateJdContent}
+              onOpenImport={() => setImportModalState({ open: true, target: '个人简历' })}
+              assistantDraft={assistantDraft}
+            />
+          ) : null}
+
+          {activeTab === 'knowledge' ? (
+            <KnowledgeCenterPage
+              exemplars={exemplars}
+              onToggleExemplarDoc={(docId, nextEnabled) => {
+                setExemplars((prev) =>
+                  prev.map((e) => (belongsToExemplarDoc(e, docId) ? { ...e, isEnabled: nextEnabled } : e)),
+                );
+                if (backendLiveRef.current && !docId.startsWith('legacy:')) {
+                  void api.knowledge
+                    .toggleExemplar(docId, nextEnabled, newOpId('ex-toggle'))
+                    .catch(() => undefined);
+                }
+              }}
+              onDeleteExemplarDoc={(docId) => {
+                setExemplars((prev) => prev.filter((e) => !belongsToExemplarDoc(e, docId)));
+                if (backendLiveRef.current && !docId.startsWith('legacy:')) {
+                  void api.knowledge.deleteExemplar(docId).catch(() => undefined);
+                }
+              }}
+              skills={skills}
+              defaultJobRole={persona.targetRole || 'AI Agent 开发'}
+              onCreateCollection={handleCreateCollection}
+              onUpdateCollection={handleUpdateCollection}
+              onDeleteCollection={handleDeleteCollection}
+              onImportPostToCollection={(collectionId) =>
+                setImportModalState({ open: true, target: '大厂面经', collectionId })
+              }
+              onLaunchSkillInterview={(collectionId) => {
+                setLaunchPreset({
+                  sourceMode: 'skill_project',
+                  skillId: collectionId,
+                  nonce: Date.now(),
+                });
+                setActiveTab('interview');
+              }}
+              onLaunchOriginalPractice={(collectionId) => {
+                setLaunchPreset({
+                  sourceMode: 'original_questions',
+                  collectionId,
+                  nonce: Date.now(),
+                });
+                setActiveTab('interview');
+              }}
+              baguChunks={baguChunks}
+              targetJds={targetJds}
+              activeJdId={activeJdId}
+              onSelectJd={setActiveJdId}
+              onUpdateJdContent={handleUpdateJdContent}
+              onDeleteJd={handleDeleteJd}
+              assetNote={assetNote}
+              onOpenImportAsset={(assetType) => setImportModalState({ open: true, target: assetType })}
+            />
+          ) : null}
+
+          {activeTab === 'interview' ? (
+            <MockInterviewPage
+              versions={versions}
+              skills={skills}
+              baguChunks={baguChunks}
+              targetJd={activeJd}
+              jobRole={activeJd?.jobRole ?? persona.targetRole}
+              mode={interviewMode}
+              onChangeMode={setInterviewMode}
+              running={interviewRunning}
+              onSetRunning={setInterviewRunning}
+              questions={interviewQuestions}
+              onUpdateQuestions={setInterviewQuestions}
+              session={interviewSession}
+              onStartSession={setInterviewSession}
+              onSessionStatus={(status) =>
+                setInterviewSession((prev) => (prev ? { ...prev, status } : prev))
+              }
+              launchPreset={launchPreset}
+              onOpenKnowledge={() => setActiveTab('knowledge')}
+              onFinishInterview={(record) => {
+                setInterviewSession(record.session);
+                setInterviewQuestions(record.questions);
+                setInterviewRecords((prev) => [
+                  record,
+                  ...prev.filter((r) => r.session.id !== record.session.id),
+                ]);
+                setActiveRecordId(record.session.id);
+                setInterviewRunning(false);
+                setActiveTab('evaluation');
+              }}
+            />
+          ) : null}
+
+          {activeTab === 'evaluation' ? (
+            <EvaluationReviewPage
+              records={interviewRecords}
+              activeRecordId={activeRecordId}
+              onSelectRecord={setActiveRecordId}
+              onDeleteRecord={(sessionId) => {
+                setInterviewRecords((prev) => {
+                  const next = prev.filter((r) => r.session.id !== sessionId);
+                  if (activeRecordId === sessionId) setActiveRecordId(next[0]?.session.id ?? '');
+                  return next;
+                });
+              }}
+              questions={interviewQuestions}
+              baguChunks={baguChunks}
+              session={interviewSession}
+              existingMistakeQuestionTitles={mistakes.map((m) => m.mainQuestion)}
+              onCommitMistakes={handleCommitMistakes}
+              onAskCopilotQuestion={(title) => {
+                setCopilotOpen(true);
+                handleCopilotSend(`请针对这道复盘题再讲透底层原理：${title}`);
+              }}
+            />
+          ) : null}
+
+          {activeTab === 'mistakes' ? (
+            <MistakeBookPage
+              mistakes={mistakes}
+              baguChunks={baguChunks}
+              onToggleMastery={(id) => {
+                const target = mistakes.find((m) => m.id === id);
+                const nextStatus = target?.masteryStatus === 'mastered' ? 'unmastered' : 'mastered';
+                setMistakes((prev) =>
+                  prev.map((m) => (m.id === id ? { ...m, masteryStatus: nextStatus } : m)),
+                );
+                if (backendLiveRef.current) {
+                  void api.mistakes.updateMastery(id, nextStatus, newOpId('mk-mastery')).catch(() => undefined);
+                }
+              }}
+              onRemoveMistake={(id) => {
+                setMistakes((prev) => prev.filter((m) => m.id !== id));
+                if (backendLiveRef.current) {
+                  void api.mistakes.remove(id, newOpId('mk-del')).catch(() => undefined);
+                }
+              }}
+              onAskCopilot={(m) => {
+                setCopilotOpen(true);
+                handleCopilotSend(`请用工程代码示例帮我讲透错题：${m.mainQuestion}`);
+              }}
+            />
+          ) : null}
+        </main>
+
+        {copilotOpen ? (
+          <>
+            <div
+              className="copilot-scrim"
+              aria-hidden="true"
+              onClick={() => setCopilotOpen(false)}
+            />
+            <PersistentCopilot
+              activeTab={activeTab}
+              interviewRunning={isStrictSessionActive}
+              interviewMode={interviewMode}
+              contextLabel={contextLabel}
+              messages={copilotMessages}
+              onSendMessage={handleCopilotSend}
+              draftTargetLabel={draftTarget?.label ?? null}
+              onQuickApplyDraft={(quote) => {
+                if (!draftTarget) return;
+                setAssistantDraft({ suggestionId: draftTarget.suggestionId, fieldKey: draftTarget.fieldKey, text: quote });
+                setActiveTab('resume');
+              }}
+              onClose={() => setCopilotOpen(false)}
+            />
+          </>
+        ) : null}
+      </div>
+
+      <ModelConfigModal
+        open={modelModalOpen}
+        config={modelConfig}
+        onSave={handleSaveModelConfig}
+        onClearStoredKeys={handleClearStoredKeys}
+        onClose={() => setModelModalOpen(false)}
+      />
+
+      <MultimodalImportModal
+        key={importModalState.target}
+        open={importModalState.open}
+        targetLabel={importModalState.target}
+        initialSampleMd={importSample.md}
+        defaultFileName={importSample.fileName}
+        defaultJobRole={persona.targetRole || 'AI Agent 开发'}
+        needsJobRole={importModalState.target !== '个人简历'}
+        onConfirm={handleConfirmImport}
+        onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
+      />
+    </div>
+  );
+}
+
+export default App;

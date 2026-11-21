@@ -1,0 +1,7 @@
+{
+  "name": "offerspec-functions",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "业务核心：运行时无关的 _shared 模块 + 单一 dispatcher。上云时同目录直接作为 Qoder Sites Functions 部署，本地由 server/ 以 Node ESM 方式引入。"
+}

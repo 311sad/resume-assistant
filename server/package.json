@@ -1,0 +1,25 @@
+{
+  "name": "offerspec-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "OfferSpec 本地后端：Node + TypeScript + Docker PostgreSQL，业务核心复用 functions/_shared 的运行时无关模块",
+  "scripts": {
+    "pg:up": "docker compose up -d postgres",
+    "pg:down": "docker compose down",
+    "dev": "node --watch --env-file=.env src/index.ts",
+    "start": "node --env-file=.env src/index.ts",
+    "seed": "node --env-file=.env src/seed.ts",
+    "unit": "node --env-file=.env src/unit.ts",
+    "smoke": "node --env-file=.env src/smoke.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.9.0"
+  }
+}
