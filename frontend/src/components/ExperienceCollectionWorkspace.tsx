@@ -35,7 +35,6 @@ export function ExperienceCollectionWorkspace({
   const [selectedId, setSelectedId] = useState<string>(collections[0]?.id ?? '');
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newCompany, setNewCompany] = useState('');
   const [newRole, setNewRole] = useState(defaultJobRole || 'AI Agent 开发');
 
   const [editingSkill, setEditingSkill] = useState(false);
@@ -61,12 +60,11 @@ export function ExperienceCollectionWorkspace({
     if (!name) return;
     const id = onCreateCollection({
       name,
-      company: newCompany.trim() || name,
+      company: name,
       jobRole: newRole.trim() || defaultJobRole || 'AI Agent 开发',
     });
     setSelectedId(id);
     setNewName('');
-    setNewCompany('');
     setCreating(false);
   };
 
@@ -138,63 +136,19 @@ export function ExperienceCollectionWorkspace({
   if (collections.length === 0) {
     return (
       <div className="page-container">
-        <div className="page-inner" style={{ maxWidth: 640 }}>
+        <div className="page-inner">
           {assetNote ? (
             <div className="risk-banner">
               <span className="kv-key">回执</span>
               <span>{assetNote}</span>
             </div>
           ) : null}
-
-          <div className="surface-panel">
-            <span className="list-head-title">新建面经集</span>
-            <div className="field-grid">
-              <div className="field-group is-span">
-                <label className="field-label" htmlFor="first-col-name">
-                  面经集名称
-                </label>
-                <input
-                  id="first-col-name"
-                  className="input"
-                  placeholder="如 字节 AI Agent 实习 / 腾讯后端一面"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleCreate();
-                  }}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="first-col-role">
-                  目标岗位
-                </label>
-                <input
-                  id="first-col-role"
-                  className="input"
-                  value={newRole}
-                  placeholder="如 AI Agent 开发"
-                  onChange={(e) => setNewRole(e.target.value)}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="first-col-company">
-                  公司 / 分类标签（选填）
-                </label>
-                <input
-                  id="first-col-company"
-                  className="input"
-                  value={newCompany}
-                  placeholder="如 字节跳动"
-                  onChange={(e) => setNewCompany(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="action-row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn btn-primary" disabled={!newName.trim()} onClick={handleCreate}>
-                <Plus size={14} aria-hidden="true" />
-                <span>创建面经集</span>
-              </button>
-            </div>
+          <div className="empty-state">
+            <strong>暂无面经集</strong>
+            <button type="button" className="btn btn-primary" onClick={() => onImportPostToCollection('')}>
+              <FileUp size={14} aria-hidden="true" />
+              <span>导入面经</span>
+            </button>
           </div>
         </div>
       </div>
@@ -491,14 +445,14 @@ export function ExperienceCollectionWorkspace({
 
             {active.posts.length === 0 ? (
               <div className="empty-state">
-                <strong>尚未导入面经</strong>
+                <strong>暂无面经</strong>
                 <button
                   type="button"
                   className="btn btn-primary"
                   onClick={() => onImportPostToCollection(active.id)}
                 >
                   <FileUp size={14} aria-hidden="true" />
-                  <span>导入面经（图片或文本）</span>
+                  <span>导入面经</span>
                 </button>
               </div>
             ) : (
