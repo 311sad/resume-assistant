@@ -364,7 +364,18 @@ export function ResumeWorkspacePage({
   const [jdExpanded, setJdExpanded] = useState(false);
   const [linkedItemId, setLinkedItemId] = useState<string | null>(null);
   const [flashedItemId, setFlashedItemId] = useState<string | null>(null);
+  const [scanPulse, setScanPulse] = useState(false);
   const flashTimerRef = useRef<number | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
+
+  const isScanning = analyzing || scanPulse;
+
+  const handleReanalyzeWithScan = () => {
+    setScanPulse(true);
+    if (scanTimerRef.current !== null) window.clearTimeout(scanTimerRef.current);
+    scanTimerRef.current = window.setTimeout(() => setScanPulse(false), 1250);
+    onReanalyze();
+  };
 
   const handleApplySuggestionWithFlash = (
     suggestionId: string,
@@ -637,8 +648,13 @@ export function ResumeWorkspacePage({
           <span>模范库</span>
         </button>
 
-        <button type="button" className="btn btn-compact btn-primary" onClick={onReanalyze} disabled={analyzing}>
-          <RefreshCwIcon spinning={analyzing} />
+        <button
+          type="button"
+          className="btn btn-compact btn-primary"
+          onClick={handleReanalyzeWithScan}
+          disabled={analyzing}
+        >
+          <RefreshCwIcon spinning={isScanning} />
           <span>{analyzing ? '分析中…' : '重新分析'}</span>
         </button>
       </div>
@@ -777,33 +793,35 @@ export function ResumeWorkspacePage({
           </div>
         ) : null}
 
-        {/* 阶段一：整体宏观诊断 */}
+        {/* 阶段一：同心圆环仪表盘 + 整体宏观诊断 */}
         <div className="macro-plate">
-          <div className="metrics-row">
-            <div className="metric-cell">
-              <span className="metric-label">{analysisMode === 'jd_targeted' ? 'JD 匹配度' : '结构完整度'}</span>
-              <span className="metric-num is-accent">
-                {analysisMode === 'jd_targeted' ? jdMatch.score : structureScore}
-                <span className="metric-unit">%</span>
-              </span>
+          <div className="macro-gauge-deck">
+            <div className="macro-gauge-pair">
+              <RadialScoreGauge
+                value={structureScore}
+                label="结构基准"
+                sublabel={`v${activeVersion?.versionNo ?? 1}`}
+                tone="accent"
+              />
+              {analysisMode === 'jd_targeted' && activeJd ? (
+                <RadialScoreGauge
+                  value={jdMatch.score}
+                  suffix="%"
+                  label="JD 覆盖"
+                  sublabel={activeJd.jobRole || '目标岗'}
+                  tone={jdMatch.score >= 70 ? 'success' : 'warn'}
+                />
+              ) : null}
             </div>
-            <div className="metric-cell">
-              <span className="metric-label">简历版本</span>
-              <span className="metric-num">v{activeVersion?.versionNo}</span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">拷打高风险</span>
-              <span className="metric-num is-warn">
-                {riskCount}
-                <span className="metric-unit">处</span>
-              </span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">待决策建议</span>
-              <span className="metric-num">
-                {pending.length}
-                <span className="metric-unit">条</span>
-              </span>
+            <div className="macro-gauge-stats">
+              <div className="macro-stat-pill">
+                <span className="macro-stat-label">拷打风险</span>
+                <span className="macro-stat-num is-warn">{riskCount}</span>
+              </div>
+              <div className="macro-stat-pill">
+                <span className="macro-stat-label">待决策</span>
+                <span className="macro-stat-num">{pending.length}</span>
+              </div>
             </div>
           </div>
 
@@ -837,7 +855,7 @@ export function ResumeWorkspacePage({
             <p>
               {activeResume.title}（v{activeVersion?.versionNo}）暂无可展示的修改建议。
             </p>
-            <button type="button" className="btn btn-primary" onClick={onReanalyze} disabled={analyzing}>
+            <button type="button" className="btn btn-primary" onClick={handleReanalyzeWithScan} disabled={analyzing}>
               <span>{analyzing ? '分析中…' : '开始诊断'}</span>
             </button>
           </div>
@@ -1231,12 +1249,12 @@ export function ResumeWorkspacePage({
 
               <section
                 className={`canvas-pane ${paneId === 'preview' ? 'pane-doc' : ''} ${
-                  focusedPaneId === paneId ? 'is-focused' : ''
-                } ${isDragGlowRight ? 'is-drag-glow-right' : ''} ${
-                  isDragGlowLeft ? 'is-drag-glow-left' : ''
-                } ${draggedPaneId === paneId ? 'is-dragging' : ''} ${
-                  dropTargetPaneId === paneId ? 'is-drop-target' : ''
-                }`}
+                  paneId === 'analysis' && isScanning ? 'is-scanning' : ''
+                } ${focusedPaneId === paneId ? 'is-focused' : ''} ${
+                  isDragGlowRight ? 'is-drag-glow-right' : ''
+                } ${isDragGlowLeft ? 'is-drag-glow-left' : ''} ${
+                  draggedPaneId === paneId ? 'is-dragging' : ''
+                } ${dropTargetPaneId === paneId ? 'is-drop-target' : ''}`}
                 aria-label={PANE_LABEL[paneId]}
                 onMouseDown={() => setFocusedPaneId(paneId)}
                 onFocusCapture={() => setFocusedPaneId(paneId)}
@@ -1316,6 +1334,7 @@ export function ResumeWorkspacePage({
                 </div>
 
                 <div className="canvas-pane-body">
+                  {paneId === 'analysis' ? <div className="analysis-holo-scanline" aria-hidden="true" /> : null}
                   {renderPaneBody(paneId)}
                   {!isLastVisible ? (
                     <button
@@ -1333,6 +1352,51 @@ export function ResumeWorkspacePage({
             </div>
           );
         })}
+      </div>
+    </div>
+  );
+}
+
+function RadialScoreGauge({
+  value,
+  suffix = '',
+  label,
+  sublabel,
+  tone = 'accent',
+}: {
+  value: number;
+  suffix?: string;
+  label: string;
+  sublabel: string;
+  tone?: 'accent' | 'success' | 'warn';
+}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(value)));
+  const r = 16.5;
+  const circumference = Number((2 * Math.PI * r).toFixed(2));
+  const offset = Number((circumference * (1 - clamped / 100)).toFixed(2));
+  return (
+    <div className={`radial-gauge is-${tone}`}>
+      <div className="radial-gauge-ring">
+        <svg width="46" height="46" viewBox="0 0 46 46" aria-hidden="true">
+          <circle className="gauge-outer-ticks" cx="23" cy="23" r="21" />
+          <circle className="gauge-track" cx="23" cy="23" r={r} />
+          <circle
+            className="gauge-progress"
+            cx="23"
+            cy="23"
+            r={r}
+            strokeDasharray={circumference}
+            strokeDashoffset={offset}
+          />
+        </svg>
+        <span className="radial-gauge-value">
+          {clamped}
+          {suffix}
+        </span>
+      </div>
+      <div className="radial-gauge-meta">
+        <span className="radial-gauge-label">{label}</span>
+        <span className="radial-gauge-sub">{sublabel}</span>
       </div>
     </div>
   );
