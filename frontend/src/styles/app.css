@@ -2159,6 +2159,14 @@ body,
   max-width: none;
 }
 
+/* 与简历工作台同一口径：## 模块标题用强调蓝，姓名仍走墨色（.sheet-name） */
+.exemplar-doc-sheet .md-prose h2 {
+  color: var(--color-accent);
+  padding-bottom: var(--space-2xs);
+  border-bottom: var(--rule-hair) solid var(--color-accent-border);
+  letter-spacing: 0.02em;
+}
+
 .exemplar-chunks-drawer {
   border-radius: var(--radius-inner);
   border: var(--rule-hair) solid var(--color-rule);
@@ -2366,5 +2374,1197 @@ body,
     max-height: 220px;
     border-right: none;
     border-bottom: var(--rule-hair) solid var(--color-rule);
+  }
+}
+
+/* ==========================================================================
+   多简历左侧半圆画廊抽屉 + 三模块磁吸平铺画布
+   ========================================================================== */
+
+.btn-compact {
+  height: 28px;
+  padding-inline: 10px;
+  font-size: var(--text-xs);
+  gap: 5px;
+}
+
+.btn-compact.btn-icon-only {
+  width: 28px;
+  padding-inline: 0;
+}
+
+.select-compact,
+.input-compact {
+  height: 28px;
+  font-size: var(--text-xs);
+  padding-inline: 8px;
+}
+
+.toggle-btn-compact {
+  height: 28px;
+  font-size: var(--text-xs);
+  padding-inline: 4px;
+}
+
+.toggle-btn-compact .switch-track {
+  width: 30px;
+  height: 17px;
+}
+
+.toggle-btn-compact .switch-thumb {
+  width: 11px;
+  height: 11px;
+}
+
+.toggle-btn-compact .switch-track.is-on .switch-thumb {
+  transform: translateX(13px);
+}
+
+.workspace-canvas-host {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  padding-left: 14px;
+  background: var(--color-paper);
+}
+
+/* 左侧紧贴屏幕边缘的半圆抽屉 */
+.resume-arc-dock {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: var(--z-sticky);
+  pointer-events: none;
+}
+
+.resume-arc-dock.is-open {
+  width: 520px;
+}
+
+.arc-dock-trigger {
+  pointer-events: auto;
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 68px;
+  border: var(--rule-hair) solid var(--color-accent-border);
+  border-left: none;
+  border-radius: 0 68px 68px 0;
+  background:
+    radial-gradient(circle at 0% 50%, oklch(46% 0.08 274 / 0.35), transparent 72%),
+    var(--color-paper-2);
+  color: var(--color-ink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding-right: 6px;
+  cursor: pointer;
+  box-shadow: 6px 8px 24px -8px oklch(6% 0.02 268 / 0.8), inset -1px 0 0 oklch(84% 0.085 274 / 0.25);
+  transition:
+    width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    opacity 200ms var(--ease-out),
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.arc-dock-trigger::after {
+  content: "";
+  position: absolute;
+  inset: 5px 5px 5px -4px;
+  border-radius: 0 60px 60px 0;
+  border: 1px solid oklch(77% 0.10 274 / 0.22);
+  border-left: none;
+  pointer-events: none;
+}
+
+.arc-dock-trigger:hover {
+  width: 40px;
+  border-color: var(--color-accent);
+  background:
+    radial-gradient(circle at 0% 50%, oklch(54% 0.10 274 / 0.42), transparent 76%),
+    var(--color-paper-3);
+}
+
+.resume-arc-dock.is-open .arc-dock-trigger {
+  opacity: 0;
+  transform: translate(-8px, -50%) scale(0.9);
+}
+
+.arc-trigger-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-accent-hi);
+  line-height: 1;
+}
+
+/* 同心圆弧星球轮盘舞台 */
+.arc-orbit-stage {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 520px;
+  height: 420px;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: left center;
+  transform: translateY(-50%) scale(0.64);
+  transition:
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms var(--ease-out);
+}
+
+.resume-arc-dock.is-open .arc-orbit-stage {
+  pointer-events: none;
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
+/* 半圆玻璃底座（圆心严格位于 (0, 210px)，直径 408px -> 半径 204px） */
+.arc-semi-shell {
+  position: absolute;
+  left: -204px;
+  top: 50%;
+  width: 408px;
+  height: 408px;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  background:
+    radial-gradient(
+      circle at 52% 50%,
+      oklch(24% 0.032 272 / 0.72) 0%,
+      oklch(14% 0.018 268 / 0.94) 68%,
+      oklch(55% 0.14 274 / 0.16) 100%
+    );
+  border: 1.5px solid oklch(74% 0.11 274 / 0.38);
+  backdrop-filter: blur(20px);
+  box-shadow:
+    16px 0 48px -8px oklch(4% 0.02 268 / 0.88),
+    inset -2px 0 22px oklch(74% 0.12 274 / 0.24);
+  transition: border-color 320ms var(--ease-out), box-shadow 320ms var(--ease-out);
+  pointer-events: none;
+  overscroll-behavior: contain;
+}
+
+.resume-arc-dock.is-open .arc-semi-shell {
+  pointer-events: auto;
+}
+
+/* 第三圈：外层简历主星轨虚线环（半径 R = 148px，直径 296px，随滚轮角度联动旋转） */
+.arc-orbit-ring-outer {
+  position: absolute;
+  left: -148px;
+  top: 50%;
+  width: 296px;
+  height: 296px;
+  border-radius: 50%;
+  border: 1px dashed oklch(76% 0.11 274 / 0.38);
+  transform: translateY(-50%) rotate(var(--orbit-rot, 0deg));
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 300ms var(--ease-out);
+  pointer-events: none;
+}
+
+.arc-orbit-stage.is-plus-mode .arc-orbit-ring-outer {
+  opacity: 0.18;
+}
+
+/* 第二圈：新建/导入卫星轨道环（半径 R = 88px，直径 176px，悬停 + 时充能发光） */
+.arc-orbit-ring-second {
+  position: absolute;
+  left: -88px;
+  top: 50%;
+  width: 176px;
+  height: 176px;
+  border-radius: 50%;
+  border: 1px dashed oklch(74% 0.08 274 / 0.2);
+  transform: translateY(-50%) rotate(calc(var(--orbit-rot, 0deg) * -0.5));
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 280ms var(--ease-out),
+    box-shadow 280ms var(--ease-out);
+  pointer-events: none;
+}
+
+.arc-orbit-stage.is-plus-mode .arc-orbit-ring-second {
+  border-color: oklch(80% 0.12 274 / 0.72);
+  box-shadow:
+    0 0 24px oklch(68% 0.14 274 / 0.32),
+    inset 0 0 20px oklch(68% 0.14 274 / 0.22);
+}
+
+/* 第一圈：紧贴屏幕左边缘的纯粹半圆 + 中枢（无文字，不弹长方形卡片） */
+@keyframes plusGravityPulse {
+  0% {
+    transform: scale(0.9);
+    border-color: oklch(84% 0.11 274 / 0.72);
+  }
+  100% {
+    transform: scale(1.62);
+    border-color: oklch(76% 0.12 274 / 0);
+  }
+}
+
+.arc-core-plus-semi {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 44px;
+  height: 88px;
+  transform: translateY(-50%);
+  border-radius: 0 88px 88px 0;
+  padding: 0 6px 0 0;
+  background:
+    radial-gradient(
+      circle at 0% 50%,
+      oklch(68% 0.14 274 / 0.44) 0%,
+      oklch(24% 0.05 274 / 0.92) 58%,
+      oklch(16% 0.02 268 / 0.96) 100%
+    );
+  border: 1.5px solid oklch(80% 0.11 274 / 0.65);
+  border-left: none;
+  box-shadow:
+    6px 0 24px oklch(62% 0.14 274 / 0.34),
+    inset -2px 0 12px oklch(82% 0.11 274 / 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 22;
+  pointer-events: none;
+  transition:
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 220ms var(--ease-out),
+    box-shadow 280ms var(--ease-out),
+    background 280ms var(--ease-out);
+}
+
+.resume-arc-dock.is-open .arc-core-plus-semi {
+  pointer-events: auto;
+}
+
+.arc-core-plus-semi::before {
+  content: "";
+  position: absolute;
+  inset: 5px 5px 5px 0;
+  border-radius: 0 80px 80px 0;
+  border: 1px dashed oklch(86% 0.09 274 / 0.38);
+  border-left: none;
+  pointer-events: none;
+}
+
+.arc-core-plus-semi::after {
+  content: "";
+  position: absolute;
+  left: -50px;
+  top: 50%;
+  width: 100px;
+  height: 100px;
+  margin-top: -50px;
+  border-radius: 50%;
+  border: 1.5px solid transparent;
+  pointer-events: none;
+}
+
+.arc-orbit-stage.is-plus-mode .arc-core-plus-semi {
+  width: 50px;
+  height: 100px;
+  border-color: oklch(92% 0.06 274);
+  background:
+    radial-gradient(
+      circle at 0% 50%,
+      oklch(76% 0.14 274 / 0.68) 0%,
+      oklch(44% 0.15 274 / 0.94) 56%,
+      oklch(18% 0.03 268 / 0.98) 100%
+    );
+  box-shadow:
+    10px 0 38px oklch(64% 0.16 274 / 0.78),
+    0 0 0 5px oklch(74% 0.12 274 / 0.16),
+    inset -2px 0 18px oklch(92% 0.07 274 / 0.55);
+}
+
+.arc-orbit-stage.is-plus-mode .arc-core-plus-semi::after {
+  animation: plusGravityPulse 1.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* 纯几何十字星芒 + 号（悬停旋转 90° 并发光） */
+.arc-plus-glyph {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), filter 260ms var(--ease-out);
+}
+
+.arc-plus-glyph::before,
+.arc-plus-glyph::after {
+  content: "";
+  position: absolute;
+  background: oklch(94% 0.04 274);
+  border-radius: 999px;
+  box-shadow: 0 0 10px oklch(82% 0.12 274 / 0.9);
+}
+
+.arc-plus-glyph::before {
+  width: 16px;
+  height: 2px;
+}
+
+.arc-plus-glyph::after {
+  width: 2px;
+  height: 16px;
+}
+
+.arc-orbit-stage.is-plus-mode .arc-plus-glyph {
+  transform: rotate(90deg) scale(1.16);
+  filter: drop-shadow(0 0 8px oklch(98% 0.02 274 / 0.95));
+}
+
+/* 第二圈（R = 88px）仅在悬停 + 时弹出的「新建」「导入」两个卫星圆 */
+.arc-satellite-node {
+  position: absolute;
+  width: 46px;
+  height: 46px;
+  margin-left: -23px;
+  margin-top: -23px;
+  border-radius: 50%;
+  padding: 0;
+  background: radial-gradient(circle at 30% 25%, oklch(36% 0.11 274), oklch(17% 0.024 268) 78%);
+  border: 1.5px solid oklch(80% 0.11 274 / 0.78);
+  box-shadow:
+    0 0 0 3px oklch(68% 0.14 274 / 0.16),
+    0 8px 22px oklch(4% 0.02 268 / 0.85),
+    0 0 18px oklch(66% 0.14 274 / 0.45);
+  color: oklch(94% 0.04 274);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+  z-index: 21;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(var(--from-dx, -54px), var(--from-dy, 0px)) scale(0.35);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out),
+    background 180ms var(--ease-out);
+}
+
+.arc-satellite-node.is-import {
+  transition-delay: 35ms;
+}
+
+.arc-orbit-stage.is-plus-mode .arc-satellite-node {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(0, 0) scale(1);
+}
+
+.arc-orbit-stage.is-plus-mode .arc-satellite-node:hover {
+  transform: translate(0, 0) scale(1.16);
+  border-color: oklch(96% 0.03 274);
+  background: radial-gradient(circle at 30% 25%, oklch(52% 0.16 274), oklch(26% 0.08 274) 80%);
+  box-shadow:
+    0 0 0 5px oklch(82% 0.11 274 / 0.28),
+    0 0 28px oklch(72% 0.15 274 / 0.85);
+}
+
+.arc-satellite-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.arc-dock-head {
+  position: absolute;
+  top: 18px;
+  left: 14px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  background: oklch(17% 0.018 268 / 0.9);
+  border: var(--rule-hair) solid oklch(68% 0.10 274 / 0.35);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+.arc-nodes-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+
+/* 第三圈（R = 148px）极坐标同心圆弧上的正圆形简历节点 */
+@keyframes gyroSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nodeRipple {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@keyframes ejectToOuterOrbit {
+  0% {
+    left: 78px;
+    top: 169px;
+    transform: scale(0.38);
+    opacity: 0.25;
+    box-shadow: 0 0 36px 12px oklch(82% 0.12 274 / 0.92);
+  }
+  100% {
+    transform: scale(1.06);
+  }
+}
+
+.arc-circle-node {
+  position: absolute;
+  width: 56px;
+  height: 56px;
+  margin-left: -28px;
+  margin-top: -28px;
+  border-radius: 50%;
+  padding: 0;
+  background: radial-gradient(circle at 30% 25%, oklch(27% 0.028 270), oklch(17% 0.018 268) 76%);
+  border: 1.5px solid oklch(64% 0.04 268 / 0.42);
+  box-shadow: 0 8px 20px -4px oklch(4% 0.02 268 / 0.78);
+  color: var(--color-ink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: var(--node-opacity, 1);
+  transform: scale(var(--node-scale, 1));
+  transition:
+    left 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 260ms var(--ease-out),
+    filter 260ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+/* 只有当鼠标悬浮在第一圈 +（及第二圈新建/导入卫星圆）时，第三圈简历圆才暗淡退后 */
+.arc-orbit-stage.is-plus-mode .arc-circle-node {
+  opacity: 0.22 !important;
+  filter: saturate(0.25) brightness(0.6);
+}
+
+.arc-circle-node.is-newly-born {
+  animation: ejectToOuterOrbit 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.arc-circle-node.is-active,
+.arc-circle-node.is-hovered,
+.arc-circle-node:hover {
+  border-color: var(--color-accent-hi);
+  box-shadow:
+    0 0 0 4px oklch(74% 0.12 274 / 0.2),
+    0 0 24px -2px oklch(68% 0.15 274 / 0.6);
+  z-index: 14;
+}
+
+/* 当前激活简历的双环陀螺仪旋转光圈 */
+.arc-circle-node.is-active::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  border: 1px dashed oklch(80% 0.11 274 / 0.72);
+  animation: gyroSpin 10s linear infinite;
+  pointer-events: none;
+}
+
+/* 鼠标悬停时的径向能量脉冲波纹 */
+.arc-circle-node.is-hovered::before {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 1.5px solid oklch(78% 0.12 274 / 0.65);
+  animation: nodeRipple 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  pointer-events: none;
+}
+
+.circle-node-ver {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1;
+  color: var(--color-accent-hi);
+}
+
+.circle-node-short {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--color-ink);
+  margin-top: 2px;
+  letter-spacing: -0.01em;
+  max-width: 46px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.circle-node-bar {
+  width: 15px;
+  height: 2px;
+  border-radius: 999px;
+  margin-top: 3px;
+  background: oklch(54% 0.04 268 / 0.65);
+  transition: background-color 180ms var(--ease-out), width 180ms var(--ease-out);
+}
+
+.arc-circle-node.is-active .circle-node-bar,
+.arc-circle-node.is-hovered .circle-node-bar {
+  width: 20px;
+  background: var(--color-accent-hi);
+}
+
+/* 悬停圆形节点与右侧长方形预览卡之间的动态激光连接束 */
+@keyframes laserFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+.arc-laser-connector {
+  position: absolute;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    var(--color-accent-hi) 0%,
+    oklch(82% 0.12 274 / 0.9) 45%,
+    oklch(74% 0.11 274 / 0.16) 100%
+  );
+  background-size: 200% 100%;
+  box-shadow: 0 0 10px oklch(74% 0.14 274 / 0.65);
+  transform-origin: 0 50%;
+  animation: laserFlow 1.4s linear infinite;
+  pointer-events: none;
+  z-index: 22;
+}
+
+/* 悬停弹出的长方形全息 A4 简历预览卡片 */
+@keyframes popoverFanIn {
+  from {
+    opacity: 0;
+    transform: translateX(-14px) scale(0.94);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+    filter: blur(0);
+  }
+}
+
+.arc-preview-popover {
+  position: absolute;
+  width: 272px;
+  border-radius: 14px;
+  padding: 12px;
+  background: oklch(16% 0.02 268 / 0.96);
+  backdrop-filter: blur(18px);
+  border: 1.5px solid oklch(74% 0.12 274 / 0.56);
+  box-shadow:
+    0 22px 52px -12px oklch(4% 0.02 268 / 0.92),
+    0 0 28px -4px oklch(68% 0.14 274 / 0.3);
+  z-index: 30;
+  pointer-events: auto;
+  animation: popoverFanIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: top 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.popover-resume-card {
+  cursor: pointer;
+}
+
+.popover-a4-sheet {
+  position: relative;
+  border-radius: 9px;
+  padding: 11px 12px;
+  background: linear-gradient(180deg, oklch(21% 0.024 270) 0%, oklch(15.5% 0.018 268) 100%);
+  border: 1px solid oklch(58% 0.05 268 / 0.32);
+  overflow: hidden;
+}
+
+.popover-a4-sheet::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--color-accent), oklch(70% 0.16 302));
+}
+
+@keyframes a4SheenSweep {
+  from {
+    transform: translateX(-130%);
+  }
+  to {
+    transform: translateX(130%);
+  }
+}
+
+.popover-a4-sheet::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 24%,
+    oklch(86% 0.08 274 / 0.14) 50%,
+    transparent 76%
+  );
+  animation: a4SheenSweep 700ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  pointer-events: none;
+}
+
+.popover-a4-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid oklch(48% 0.03 268 / 0.45);
+}
+
+.popover-a4-identity {
+  min-width: 0;
+  flex: 1;
+}
+
+.popover-a4-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--color-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover-a4-intent {
+  font-size: 10.5px;
+  color: var(--color-accent-hi);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover-ver-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: oklch(58% 0.14 274 / 0.2);
+  border: 1px solid oklch(74% 0.11 274 / 0.36);
+  color: var(--color-accent-hi);
+  flex-shrink: 0;
+}
+
+.popover-a4-edu {
+  margin-top: 7px;
+  font-size: 11px;
+  color: var(--color-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover-a4-tags {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.popover-a4-tag {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: oklch(24% 0.02 268 / 0.92);
+  border: 1px solid oklch(48% 0.03 268 / 0.55);
+  color: var(--color-ink-2);
+}
+
+.popover-a4-tag.is-empty {
+  color: var(--color-muted);
+  border-style: dashed;
+}
+
+.popover-add-desc {
+  margin: 8px 0 10px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-ink-2);
+}
+
+.popover-add-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.popover-card-foot {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.popover-foot-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.popover-foot-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover-foot-sub {
+  font-size: 10px;
+  color: var(--color-muted);
+  margin-top: 1px;
+}
+
+.popover-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.arc-icon-btn {
+  width: 24px;
+  height: 24px;
+  border: 1px solid oklch(48% 0.03 268 / 0.55);
+  border-radius: var(--radius-seg);
+  background: oklch(24% 0.02 268 / 0.85);
+  color: var(--color-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.arc-icon-btn:hover {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-border);
+  color: var(--color-accent-hi);
+  transform: scale(1.08);
+}
+
+.arc-icon-btn.is-danger:hover {
+  background: var(--color-del-surface);
+  border-color: var(--color-error);
+  color: var(--color-error);
+}
+
+.arc-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+
+/* 三模块磁吸平铺画布 */
+.tiled-canvas {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tiled-canvas.is-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.canvas-slot-fragment {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  transition: flex-grow 260ms var(--ease-out);
+}
+
+.tiled-canvas.is-resizing .canvas-slot-fragment {
+  transition: none;
+}
+
+.canvas-pane {
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--color-paper);
+  border-right: var(--rule-hair) solid var(--color-rule);
+  transition:
+    opacity 200ms var(--ease-out),
+    box-shadow 180ms var(--ease-out),
+    background-color 180ms var(--ease-out);
+}
+
+.canvas-pane.pane-doc {
+  background: var(--color-paper-doc);
+}
+
+.canvas-pane.is-dragging {
+  opacity: 0.55;
+}
+
+.canvas-pane.is-drop-target {
+  box-shadow: inset 0 0 0 2px var(--color-accent);
+  background: oklch(22% 0.028 274 / 0.38);
+}
+
+/* 贴边收起窄条 */
+.canvas-pane.is-collapsed {
+  flex: 0 0 38px;
+  width: 38px;
+  padding: 14px 0;
+  border: none;
+  border-right: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper-2);
+  color: var(--color-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    width 220ms var(--ease-out);
+}
+
+.canvas-pane.is-collapsed:hover {
+  background: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.collapsed-pane-label {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  letter-spacing: 0.12em;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.collapsed-pane-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+/* 拖拽分割线 */
+.canvas-splitter {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 100%;
+  background: var(--color-paper-deep);
+  border-right: var(--rule-hair) solid var(--color-rule);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.canvas-splitter:hover,
+.tiled-canvas.is-resizing .canvas-splitter:active {
+  background: var(--color-accent-soft);
+}
+
+.splitter-grip {
+  width: 2px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--color-rule-strong);
+  transition:
+    background-color 140ms var(--ease-out),
+    height 180ms var(--ease-out);
+}
+
+.canvas-splitter:hover .splitter-grip {
+  height: 52px;
+  background: var(--color-accent);
+}
+
+/* 模块头部与工具栏 */
+.canvas-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  min-height: 46px;
+  padding: 6px 10px 6px 12px;
+  background: var(--color-paper-2);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  flex-shrink: 0;
+  cursor: grab;
+  overflow-x: auto;
+}
+
+.canvas-pane-header:active {
+  cursor: grabbing;
+}
+
+.canvas-pane-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pane-drag-grip {
+  color: var(--color-muted);
+}
+
+.pane-title-icon {
+  color: var(--color-accent);
+}
+
+.canvas-pane-title {
+  font-family: var(--font-display);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.canvas-pane-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pane-layout-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  border-left: var(--rule-hair) solid var(--color-rule);
+  flex-shrink: 0;
+}
+
+.pane-mini-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: var(--radius-seg);
+  background: transparent;
+  color: var(--color-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.pane-mini-btn:hover:not(:disabled) {
+  background: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.pane-mini-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* 模块正文与边缘快速折叠条 */
+.canvas-pane-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.canvas-pane-body .pane-scroll {
+  padding: var(--space-md);
+}
+
+.pane-edge-fold {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  border: none;
+  padding: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 160ms var(--ease-out),
+    background-color 160ms var(--ease-out);
+}
+
+.canvas-pane-body:hover .pane-edge-fold {
+  opacity: 0.65;
+}
+
+.pane-edge-fold:hover {
+  opacity: 1 !important;
+  background: oklch(46% 0.075 274 / 0.16);
+}
+
+.pane-edge-pill {
+  width: 3px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--color-accent-border);
+  transition: height 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+
+.pane-edge-fold:hover .pane-edge-pill {
+  height: 68px;
+  background: var(--color-accent);
+}
+
+@keyframes moduleSwapIn {
+  from {
+    opacity: 0.4;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.module-swap-animate {
+  animation: moduleSwapIn 200ms var(--ease-out) both;
+}
+
+/* 分析顶部归属声明与 JD 选择栏 */
+.analysis-identity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: var(--space-sm);
+  border-radius: var(--radius-control);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule-strong);
+}
+
+.analysis-identity-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.analysis-jd-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--space-md);
+}
+
+.jd-drawer-inline {
+  margin-bottom: var(--space-md);
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+
+@media (max-width: 72rem) {
+  .workspace-canvas-host {
+    padding-left: 12px;
+    overflow-x: auto;
+  }
+  .tiled-canvas {
+    min-width: 820px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arc-dock-trigger,
+  .arc-orbit-stage,
+  .arc-orbit-ring-outer,
+  .arc-orbit-ring-second,
+  .arc-core-plus-semi,
+  .arc-core-plus-semi::after,
+  .arc-plus-glyph,
+  .arc-satellite-node,
+  .arc-circle-node,
+  .arc-circle-node::before,
+  .arc-circle-node::after,
+  .arc-laser-connector,
+  .arc-preview-popover,
+  .popover-a4-sheet::after,
+  .canvas-slot-fragment,
+  .canvas-pane,
+  .module-swap-animate {
+    animation: none !important;
+    transition: none !important;
   }
 }

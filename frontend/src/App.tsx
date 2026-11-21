@@ -26,16 +26,17 @@ import {
 } from './stores/workspace';
 import {
   INITIAL_BAGU_CHUNKS,
-  INITIAL_DIFF_SUGGESTIONS,
   INITIAL_EXEMPLARS,
   INITIAL_INTERVIEW_QUESTIONS,
   INITIAL_MISTAKES,
   INITIAL_MODEL_CONFIG,
   INITIAL_PERSONA,
+  INITIAL_RESUMES,
   INITIAL_RESUME_VERSIONS,
   INITIAL_SESSION,
   INITIAL_SKILLS,
   INITIAL_TARGET_JDS,
+  createBlankResumeDocument,
 } from './data/mockSeed';
 import { EvaluationReviewPage } from './pages/EvaluationReviewPage';
 import { KnowledgeCenterPage } from './pages/KnowledgeCenterPage';
@@ -45,7 +46,6 @@ import {
   AnalysisMode,
   BaguChunk,
   CopilotMessage,
-  DiffSuggestion,
   ExemplarChunk,
   InterviewMode,
   InterviewQuestionItem,
@@ -56,10 +56,12 @@ import {
   ModelConfigMap,
   ModelStageKey,
   NavTab,
+  ResumeDocument,
   ResumeModules,
   ResumeVersion,
   TargetJd,
   UserPersona,
+  VersionAnalysisSnapshot,
 } from './types';
 
 function readInitialTab(): NavTab {
@@ -100,23 +102,25 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth > 1152 : true,
   );
 
-  // Resume state：六模块结构化字段为唯一真源，版本号由服务端生成
-  const [versions, setVersions] = useState<ResumeVersion[]>(INITIAL_RESUME_VERSIONS);
-  const [activeVersionId, setActiveVersionId] = useState(INITIAL_RESUME_VERSIONS[1].id);
-  const [suggestions, setSuggestions] = useState<DiffSuggestion[]>(INITIAL_DIFF_SUGGESTIONS);
-  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('jd_targeted');
-  const [useExemplarRag, setUseExemplarRag] = useState(true);
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analysisNote, setAnalysisNote] = useState('');
-  const [assistantDraft, setAssistantDraft] = useState<AssistantDraft | null>(null);
-
-  // JD 资产（由用户自行引入，分析与面试会话引用其 ID）
-  const [targetJds, setTargetJds] = useState<TargetJd[]>(INITIAL_TARGET_JDS);
-  const [activeJdId, setActiveJdId] = useState(INITIAL_TARGET_JDS[0]?.id ?? '');
-
-  // 匿名工作区身份：首访生成、本机保存，换设备可复制找回
+  // 匿名工作区身份：首访生成、本机保存，换设备可复制找回（需在依赖它的本地持久化状态之前初始化）
   const [clientId, setClientId] = useState(getOrCreateClientId);
   const backendLiveRef = useRef(false);
+
+  // 多简历状态：每份简历独立维护版本链（modules 真源）及按版本归档的分析结果
+  const [resumes, setResumes] = useState<ResumeDocument[]>(() => {
+    const loaded = readWorkspaceJson<ResumeDocument[]>(clientId, 'resumes', INITIAL_RESUMES);
+    return Array.isArray(loaded) && loaded.length > 0 ? loaded : INITIAL_RESUMES;
+  });
+  const [activeResumeId, setActiveResumeId] = useState<string>(() =>
+    readWorkspaceJson<string>(clientId, 'active_resume_id', INITIAL_RESUMES[0].id),
+  );
+  const [useExemplarRag, setUseExemplarRag] = useState(true);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [assistantDraft, setAssistantDraft] = useState<AssistantDraft | null>(null);
+
+  // JD 资产（由用户自行引入，空字符串表示无目标 JD → 通用诊断模式）
+  const [targetJds, setTargetJds] = useState<TargetJd[]>(INITIAL_TARGET_JDS);
+  const [activeJdId, setActiveJdId] = useState(INITIAL_TARGET_JDS[0]?.id ?? '');
 
   // Knowledge assets state（面经集与面试记录按 clientId 本地持久化，在线时同步服务端）
   const [exemplars, setExemplars] = useState<ExemplarChunk[]>(() =>
@@ -131,7 +135,7 @@ export function App() {
   // Import modal state
   const [importModalState, setImportModalState] = useState<{
     open: boolean;
-    target: '个人简历' | '模范简历' | '大厂面经' | '八股文切片' | '目标JD';
+    target: '个人简历' | '新简历' | '模范简历' | '大厂面经' | '八股文切片' | '目标JD';
     collectionId?: string;
   }>({
     open: initialModalParam === 'import',
@@ -173,6 +177,14 @@ export function App() {
         '基于 50 篇实验室论文构建 30 组人工标注问答对，验证 BM25 + 向量 RRF 相比纯向量在专有名词查询上的 Top-5 命中提升。',
     },
   ]);
+
+  useEffect(() => {
+    writeWorkspaceJson(clientId, 'resumes', resumes);
+  }, [clientId, resumes]);
+
+  useEffect(() => {
+    writeWorkspaceJson(clientId, 'active_resume_id', activeResumeId);
+  }, [clientId, activeResumeId]);
 
   useEffect(() => {
     writeWorkspaceJson(clientId, 'exemplars', exemplars);
@@ -265,22 +277,86 @@ export function App() {
     writeModelConfigRaw(JSON.stringify(cleared));
   };
 
+  const activeResume = useMemo(
+    () => resumes.find((r) => r.id === activeResumeId) ?? resumes[0],
+    [resumes, activeResumeId],
+  );
+  const versions = activeResume.versions;
+  const activeVersion = useMemo(
+    () => versions.find((v) => v.id === activeResume.activeVersionId) ?? versions[versions.length - 1],
+    [versions, activeResume.activeVersionId],
+  );
+  const activeVersionId = activeVersion.id;
+  const activeJd = targetJds.find((jd) => jd.id === activeJdId) ?? null;
+  const analysisMode: AnalysisMode = activeJd ? 'jd_targeted' : 'general';
+  const currentAnalysis = activeResume.analysisByVersion[activeVersionId] ?? null;
+  const suggestions = currentAnalysis?.suggestions ?? [];
+  const analysisNote = currentAnalysis?.analysisNote ?? '';
+
+  const updateResumeById = (resumeId: string, updater: (doc: ResumeDocument) => ResumeDocument) => {
+    setResumes((prev) => prev.map((doc) => (doc.id === resumeId ? updater(doc) : doc)));
+  };
+
+  const handleSelectResume = (resumeId: string) => {
+    setActiveResumeId(resumeId);
+    setAssistantDraft(null);
+  };
+
+  const handleCreateBlankResume = () => {
+    const blank = createBlankResumeDocument(
+      `新简历 ${resumes.length + 1}`,
+      persona.configured ? persona.targetRole : '',
+    );
+    setResumes((prev) => [...prev, blank]);
+    setActiveResumeId(blank.id);
+    setAssistantDraft(null);
+  };
+
+  const handleRenameResume = (resumeId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    updateResumeById(resumeId, (doc) => ({ ...doc, title: trimmed, updatedAt: '刚刚' }));
+  };
+
+  const handleDeleteResume = (resumeId: string) => {
+    if (resumes.length <= 1) return;
+    setResumes((prev) => {
+      const next = prev.filter((doc) => doc.id !== resumeId);
+      if (resumeId === activeResumeId && next[0]) {
+        setActiveResumeId(next[0].id);
+      }
+      return next;
+    });
+    setAssistantDraft(null);
+  };
+
+  const handleSelectVersion = (versionId: string) => {
+    updateResumeById(activeResume.id, (doc) => ({ ...doc, activeVersionId: versionId }));
+    setAssistantDraft(null);
+  };
+
   /** 六模块字段是唯一真源：结构变更后单向重算 content_md 渲染产物 */
   const handleUpdateActiveModules = (next: ResumeModules) => {
-    setVersions((prev) =>
-      prev.map((v) =>
+    updateResumeById(activeResume.id, (doc) => ({
+      ...doc,
+      updatedAt: '刚刚',
+      versions: doc.versions.map((v) =>
         v.id === activeVersionId
           ? { ...v, modules: next, contentMd: renderResumeContentMd(next), createdAt: '刚刚' }
           : v,
       ),
-    );
+    }));
   };
 
-  const appendVersion = (modules: ResumeModules, action: string, changeSummary: string) => {
-    // 版本号服务端算法为 MAX(version_no)+1，本地演示沿用同一取号方式
-    const nextNo = Math.max(...versions.map((v) => v.versionNo)) + 1;
+  const appendVersion = (
+    modules: ResumeModules,
+    action: string,
+    changeSummary: string,
+    snapshotForNewVersion?: Omit<VersionAnalysisSnapshot, 'versionId'>,
+  ) => {
+    const nextNo = Math.max(...versions.map((v) => v.versionNo), 0) + 1;
     const newVersion: ResumeVersion = {
-      id: `ver-${Date.now()}`,
+      id: `ver-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       versionNo: nextNo,
       label: `v${nextNo} ${action}`,
       createdAt: '刚刚',
@@ -288,8 +364,18 @@ export function App() {
       contentMd: renderResumeContentMd(modules),
       modules,
     };
-    setVersions((prev) => [...prev, newVersion]);
-    setActiveVersionId(newVersion.id);
+    updateResumeById(activeResume.id, (doc) => ({
+      ...doc,
+      updatedAt: '刚刚',
+      activeVersionId: newVersion.id,
+      versions: [...doc.versions, newVersion],
+      analysisByVersion: snapshotForNewVersion
+        ? {
+            ...doc.analysisByVersion,
+            [newVersion.id]: { ...snapshotForNewVersion, versionId: newVersion.id },
+          }
+        : doc.analysisByVersion,
+    }));
   };
 
   const handleApplySuggestion = (
@@ -298,72 +384,144 @@ export function App() {
     values?: Record<string, string>,
   ) => {
     const target = suggestions.find((s) => s.id === suggestionId);
-    const currentVer = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
+    const currentVer = activeVersion;
     if (!target || !currentVer || target.status === 'rejected') return;
 
     const nextModules = applySuggestion(currentVer.modules, target, mode, values);
     if (renderResumeContentMd(nextModules) === currentVer.contentMd) {
-      setAnalysisNote(`字段内容与 v${currentVer.versionNo} 完全一致，未生成新版本`);
+      updateResumeById(activeResume.id, (doc) => ({
+        ...doc,
+        analysisByVersion: {
+          ...doc.analysisByVersion,
+          [currentVer.id]: {
+            ...(doc.analysisByVersion[currentVer.id] ?? {
+              versionId: currentVer.id,
+              analyzedJdId: activeJd?.id ?? '',
+              analyzedJdTitle: activeJd?.title ?? '通用基准诊断',
+              analyzedAt: '刚刚',
+              suggestions,
+            }),
+            analysisNote: `字段内容与 v${currentVer.versionNo} 完全一致，未生成新版本`,
+          },
+        },
+      }));
       return;
     }
 
     const opId = sessionOpId('adopt', suggestionId, currentVer.id);
     if (!claimOp(opId)) {
-      setAnalysisNote(`建议「${target.moduleLabel} / ${target.itemTitle}」的采纳已落库（op_id 幂等拦截），未重复生成新版本`);
+      updateResumeById(activeResume.id, (doc) => ({
+        ...doc,
+        analysisByVersion: {
+          ...doc.analysisByVersion,
+          [currentVer.id]: {
+            ...(doc.analysisByVersion[currentVer.id] ?? {
+              versionId: currentVer.id,
+              analyzedJdId: activeJd?.id ?? '',
+              analyzedJdTitle: activeJd?.title ?? '通用基准诊断',
+              analyzedAt: '刚刚',
+              suggestions,
+            }),
+            analysisNote: `建议「${target.moduleLabel} / ${target.itemTitle}」的采纳已落库（op_id 幂等拦截），未重复生成新版本`,
+          },
+        },
+      }));
       return;
     }
 
     const action =
       target.status !== 'pending' ? '再次微调' : mode === 'edited' ? '微调采纳' : '采纳修改';
+    const nextSuggestions = suggestions.map((s) =>
+      s.id === suggestionId
+        ? {
+            ...s,
+            status: (mode === 'edited' || s.status === 'edited' ? 'edited' : 'accepted') as
+              | 'edited'
+              | 'accepted',
+            editedValues: mode === 'edited' ? values : s.editedValues,
+          }
+        : s,
+    );
+    const baseMeta = currentAnalysis ?? {
+      analyzedJdId: activeJd?.id ?? '',
+      analyzedJdTitle: activeJd?.title ?? '通用基准诊断',
+      analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+    };
+
     appendVersion(
       nextModules,
       action,
       `${action}：${target.moduleLabel} / ${target.itemTitle}（${patchLabel(target)}）`,
-    );
-    setSuggestions((prev) =>
-      prev.map((s) =>
-        s.id === suggestionId
-          ? {
-              ...s,
-              status: mode === 'edited' || s.status === 'edited' ? 'edited' : 'accepted',
-              editedValues: mode === 'edited' ? values : s.editedValues,
-            }
-          : s,
-      ),
+      {
+        analyzedJdId: baseMeta.analyzedJdId,
+        analyzedJdTitle: baseMeta.analyzedJdTitle,
+        analyzedAt: baseMeta.analyzedAt,
+        suggestions: nextSuggestions,
+      },
     );
     if (assistantDraft?.suggestionId === suggestionId) setAssistantDraft(null);
   };
 
   const handleRejectSuggestion = (suggestionId: string) => {
-    setSuggestions((prev) => prev.map((s) => (s.id === suggestionId ? { ...s, status: 'rejected' } : s)));
+    updateResumeById(activeResume.id, (doc) => {
+      const existing = doc.analysisByVersion[activeVersionId];
+      if (!existing) return doc;
+      return {
+        ...doc,
+        analysisByVersion: {
+          ...doc.analysisByVersion,
+          [activeVersionId]: {
+            ...existing,
+            suggestions: existing.suggestions.map((s) =>
+              s.id === suggestionId ? { ...s, status: 'rejected' } : s,
+            ),
+          },
+        },
+      };
+    });
   };
 
-  /** 双阶分析：后端可用时走 /resumes/analyze，否则回落本地确定性诊断器 */
+  /** 双阶分析：由是否选定目标 JD 自动决定按 JD / 通用模式，结果按「简历 + 版本」独立归档 */
   const handleReanalyze = () => {
-    const currentVer = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
+    const currentVer = activeVersion;
+    const targetResumeId = activeResume.id;
     if (!currentVer) return;
     setAnalyzing(true);
-    const jd = targetJds.find((j) => j.id === activeJdId) ?? null;
-    const previous = suggestions;
+    const jd = activeJd;
+    const mode: AnalysisMode = jd ? 'jd_targeted' : 'general';
+    const previous = currentAnalysis?.suggestions ?? [];
     window.setTimeout(() => {
       const fresh = analyzeLocally({
         modules: currentVer.modules,
         persona,
         jd,
         exemplars,
-        analysisMode,
+        analysisMode: mode,
         useExemplarRag,
         previous,
       });
       const kept = previous.filter((s) => s.status !== 'pending' || !s.id.startsWith('local:'));
       const keptIds = new Set(kept.map((s) => s.id));
       const added = fresh.filter((s) => !keptIds.has(s.id));
-      setSuggestions([...kept, ...added]);
-      setAnalysisNote(
-        added.length
-          ? `本地诊断器新增 ${added.length} 条字段级建议（必填缺口 / 量化缺失 / 高风险虚词 / JD 考点）`
-          : '本轮未新增建议：上述四类字段级规则均已被现有建议覆盖，接入服务端后由模型输出全量分块诊断',
-      );
+      const nextSuggestions = [...kept, ...added];
+      const nextNote = added.length
+        ? `新增 ${added.length} 条字段级建议（必填缺口 / 量化缺失 / 高风险虚词${jd ? ' / JD 考点' : ''}）`
+        : '本轮未新增建议：当前可检测规则均已覆盖';
+
+      updateResumeById(targetResumeId, (doc) => ({
+        ...doc,
+        analysisByVersion: {
+          ...doc.analysisByVersion,
+          [currentVer.id]: {
+            versionId: currentVer.id,
+            analyzedJdId: jd?.id ?? '',
+            analyzedJdTitle: jd ? jd.title : '通用基准诊断',
+            analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+            suggestions: nextSuggestions,
+            analysisNote: nextNote,
+          },
+        },
+      }));
       setAnalyzing(false);
     }, 420);
   };
@@ -425,12 +583,71 @@ export function App() {
     const scanSuffix = scannedPageCount ? `；${scannedPageCount} 页仍待视觉模型转写，当前正文不含该页内容` : '';
 
     if (importModalState.target === '个人简历') {
+      const parsedModules = parseMarkdownToModules(md);
+      const initialSuggestions = analyzeLocally({
+        modules: parsedModules,
+        persona,
+        jd: activeJd,
+        exemplars,
+        analysisMode,
+        useExemplarRag,
+      });
       // .md 校对确认后抽取为六模块结构化字段（解析失败整段落 extras，不静默丢内容）
       appendVersion(
-        parseMarkdownToModules(md),
+        parsedModules,
         '导入',
         `多模态导入 ${fileName}，已抽取为六模块结构化字段${scanSuffix}`,
+        {
+          analyzedJdId: activeJd?.id ?? '',
+          analyzedJdTitle: activeJd ? activeJd.title : '通用基准诊断',
+          analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          suggestions: initialSuggestions,
+        },
       );
+      return;
+    }
+
+    if (importModalState.target === '新简历') {
+      const parsedModules = parseMarkdownToModules(md);
+      const docTitle = title?.trim() || fileName.replace(/\.[^.]+$/, '') || `新简历 ${resumes.length + 1}`;
+      const verId = `ver-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const newVer: ResumeVersion = {
+        id: verId,
+        versionNo: 1,
+        label: 'v1 初始导入',
+        createdAt: '刚刚',
+        changeSummary: `多模态导入 ${fileName}${scanSuffix}`,
+        modules: parsedModules,
+        contentMd: renderResumeContentMd(parsedModules),
+      };
+      const initialSuggestions = analyzeLocally({
+        modules: parsedModules,
+        persona,
+        jd: activeJd,
+        exemplars,
+        analysisMode,
+        useExemplarRag,
+      });
+      const newDoc: ResumeDocument = {
+        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        title: docTitle,
+        createdAt: '刚刚',
+        updatedAt: '刚刚',
+        activeVersionId: verId,
+        versions: [newVer],
+        analysisByVersion: {
+          [verId]: {
+            versionId: verId,
+            analyzedJdId: activeJd?.id ?? '',
+            analyzedJdTitle: activeJd ? activeJd.title : '通用基准诊断',
+            analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+            suggestions: initialSuggestions,
+          },
+        },
+      };
+      setResumes((prev) => [...prev, newDoc]);
+      setActiveResumeId(newDoc.id);
+      setAssistantDraft(null);
       return;
     }
 
@@ -627,6 +844,8 @@ export function App() {
       client_id: clientId,
       api_keys_stored: hasStoredApiKeys(),
       persona,
+      resumes,
+      activeResumeId,
       versions,
       suggestions,
       exemplars,
@@ -645,7 +864,7 @@ export function App() {
     a.click();
     // 立即 revoke 会打断部分浏览器尚未开始的下载
     window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    setAssetNote(`已导出 ${payload.versions.length} 个简历版本、${payload.mistakes.length} 条错题（不含 API Key 明文）`);
+    setAssetNote(`已导出 ${payload.resumes.length} 份简历、${payload.mistakes.length} 条错题（不含 API Key 明文）`);
   };
 
   const handleCommitMistakes = (
@@ -778,8 +997,6 @@ export function App() {
             ? '复盘溯源'
             : '错题本';
 
-  const activeJd = targetJds.find((jd) => jd.id === activeJdId) ?? null;
-
   /** 助手「一键填入简历」的落点：当前首条待决策建议的第一个补丁字段 */
   const draftTarget = useMemo(() => {
     const target = suggestions.find((s) => s.status === 'pending' && s.fieldPatches.length > 0);
@@ -840,13 +1057,20 @@ export function App() {
           {activeTab === 'resume' ? (
             <ResumeWorkspacePage
               persona={persona}
+              resumes={resumes}
+              activeResume={activeResume}
+              onSelectResume={handleSelectResume}
+              onCreateBlankResume={handleCreateBlankResume}
+              onImportNewResume={() => setImportModalState({ open: true, target: '新简历' })}
+              onRenameResume={handleRenameResume}
+              onDeleteResume={handleDeleteResume}
               versions={versions}
               activeVersionId={activeVersionId}
-              onSelectVersion={setActiveVersionId}
+              onSelectVersion={handleSelectVersion}
               onUpdateActiveModules={handleUpdateActiveModules}
+              analysisSnapshot={currentAnalysis}
               suggestions={suggestions}
               analysisMode={analysisMode}
-              onChangeAnalysisMode={setAnalysisMode}
               useExemplarRag={useExemplarRag}
               onChangeUseExemplarRag={setUseExemplarRag}
               onReanalyze={handleReanalyze}
@@ -858,7 +1082,7 @@ export function App() {
               activeJdId={activeJdId}
               onSelectJd={setActiveJdId}
               onUpdateJdContent={handleUpdateJdContent}
-              onOpenImport={() => setImportModalState({ open: true, target: '个人简历' })}
+              onOpenImportVersion={() => setImportModalState({ open: true, target: '个人简历' })}
               assistantDraft={assistantDraft}
             />
           ) : null}
@@ -1044,7 +1268,7 @@ export function App() {
         initialSampleMd={importSample.md}
         defaultFileName={importSample.fileName}
         defaultJobRole={persona.targetRole || 'AI Agent 开发'}
-        needsJobRole={importModalState.target !== '个人简历'}
+        needsJobRole={importModalState.target !== '个人简历' && importModalState.target !== '新简历'}
         onConfirm={handleConfirmImport}
         onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
       />

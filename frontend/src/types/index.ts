@@ -98,6 +98,27 @@ export interface ResumeVersion {
   modules: ResumeModules;
 }
 
+export interface VersionAnalysisSnapshot {
+  versionId: string;
+  /** '' 表示未绑定目标 JD（通用基准诊断） */
+  analyzedJdId: string;
+  analyzedJdTitle: string;
+  analyzedAt: string;
+  suggestions: DiffSuggestion[];
+  analysisNote?: string;
+}
+
+export interface ResumeDocument {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  activeVersionId: string;
+  versions: ResumeVersion[];
+  /** 按 versionId 独立归档分析快照 */
+  analysisByVersion: Record<string, VersionAnalysisSnapshot>;
+}
+
 /* --------------------------------------------------------------------------
  * 分块诊断：字段级补丁 + 字段内行级 Diff
  * ------------------------------------------------------------------------ */

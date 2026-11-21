@@ -7,12 +7,13 @@ import {
   InterviewSkill,
   MistakeItem,
   ModelConfigMap,
+  ResumeDocument,
   ResumeModules,
   ResumeVersion,
   TargetJd,
   UserPersona,
 } from '../types';
-import { renderResumeContentMd } from '../domain/resumeModules';
+import { createDefaultModules, createEntry, renderResumeContentMd } from '../domain/resumeModules';
 
 export const INITIAL_PERSONA: UserPersona = {
   configured: true,
@@ -513,3 +514,66 @@ export const INITIAL_MISTAKES: MistakeItem[] = [
     createdAt: '2026-11-20 11:40',
   },
 ];
+
+export const INITIAL_RESUMES: ResumeDocument[] = [
+  {
+    id: 'res-default',
+    title: 'AI Agent 开发实习简历',
+    createdAt: '2026-11-19 21:10',
+    updatedAt: '2026-11-20 10:25',
+    activeVersionId: INITIAL_RESUME_VERSIONS[1].id,
+    versions: INITIAL_RESUME_VERSIONS,
+    analysisByVersion: {
+      [INITIAL_RESUME_VERSIONS[0].id]: {
+        versionId: INITIAL_RESUME_VERSIONS[0].id,
+        analyzedJdId: INITIAL_TARGET_JDS[0].id,
+        analyzedJdTitle: INITIAL_TARGET_JDS[0].title,
+        analyzedAt: '2026-11-19 21:15',
+        suggestions: INITIAL_DIFF_SUGGESTIONS.map((s) => ({ ...s, status: 'pending' as const })),
+      },
+      [INITIAL_RESUME_VERSIONS[1].id]: {
+        versionId: INITIAL_RESUME_VERSIONS[1].id,
+        analyzedJdId: INITIAL_TARGET_JDS[0].id,
+        analyzedJdTitle: INITIAL_TARGET_JDS[0].title,
+        analyzedAt: '2026-11-20 10:28',
+        suggestions: INITIAL_DIFF_SUGGESTIONS,
+      },
+    },
+  },
+];
+
+export function createBlankResumeDocument(
+  title = '未命名简历',
+  targetRole = '',
+): ResumeDocument {
+  const modules = createDefaultModules();
+  const basic = modules.modules.find((m) => m.moduleKey === 'basic_info');
+  if (basic) {
+    const nameEntry = createEntry('basic_info');
+    nameEntry.title = '姓名';
+    nameEntry.fields = { label: '姓名', value: '' };
+    const intentEntry = createEntry('basic_info');
+    intentEntry.title = '求职意向';
+    intentEntry.fields = { label: '求职意向', value: targetRole };
+    basic.entries = [nameEntry, intentEntry];
+  }
+  const verId = `ver-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const version: ResumeVersion = {
+    id: verId,
+    versionNo: 1,
+    label: 'v1 初始创建',
+    createdAt: '刚刚',
+    changeSummary: '新建空白结构化简历',
+    modules,
+    contentMd: renderResumeContentMd(modules),
+  };
+  return {
+    id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title: title.trim() || '未命名简历',
+    createdAt: '刚刚',
+    updatedAt: '刚刚',
+    activeVersionId: verId,
+    versions: [version],
+    analysisByVersion: {},
+  };
+}
