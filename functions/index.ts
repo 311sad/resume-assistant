@@ -16,7 +16,7 @@ import {
 import { decodeClientConfig } from './_shared/llm_router.ts';
 import type { HandlerCtx, HandlerFn } from './context.ts';
 import type { Services } from './services.ts';
-import { modelsStatus } from './handlers/models.ts';
+import { discoverProviderModels, modelsCatalog, modelsStatus, testProviderModel } from './handlers/models.ts';
 import { deletePersona, getPersona, putPersona } from './handlers/persona.ts';
 import {
   baguFacets,
@@ -77,6 +77,9 @@ const ROUTES: RouteDef[] = [
   { method: 'GET', pattern: '/routes', handler: routes, requireClientId: false, note: '已实现端点自述' },
 
   { method: 'GET', pattern: '/models/status', handler: modelsStatus, requireClientId: true, note: '分阶段模型槽位状态' },
+  { method: 'GET', pattern: '/models/catalog', handler: modelsCatalog, requireClientId: false, note: '同步 models.dev 开源模型供应商目录' },
+  { method: 'POST', pattern: '/models/discover', handler: discoverProviderModels, requireClientId: true, note: '按需拉取供应商 /models 列表' },
+  { method: 'POST', pattern: '/models/test', handler: testProviderModel, requireClientId: true, note: '按需检测单模型连通性与延迟' },
 
   { method: 'GET', pattern: '/persona', handler: getPersona, requireClientId: true, note: '非强制用户画像' },
   { method: 'PUT', pattern: '/persona', handler: putPersona, requireClientId: true, note: '画像写入（op_id 幂等）' },

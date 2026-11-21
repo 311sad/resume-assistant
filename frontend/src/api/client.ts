@@ -204,6 +204,53 @@ export interface VisionOcrPayload {
 export const api = {
   health: () =>
     requestJson<{ ok: boolean; baguChunks: number; embeddingReady: number; llmMode: string }>('/health'),
+  models: {
+    catalog: (refresh = false) =>
+      requestJson<{
+        source: string;
+        cached: boolean;
+        fetchedAt: string;
+        providers: Array<{
+          id: string;
+          label: string;
+          group: '国内云' | '海外' | '本地自托管';
+          baseUrl: string;
+          envPrefix: string;
+          suggestions: Array<{
+            model: string;
+            kind: 'chat' | 'vision' | 'asr' | 'tts' | 'embedding';
+            contextWindow?: number;
+          }>;
+          source: 'models.dev';
+        }>;
+      }>(`/models/catalog${refresh ? '?refresh=1' : ''}`),
+    discover: (payload: { baseUrl: string; apiKey?: string }) =>
+      requestJson<{
+        endpoint: string;
+        count: number;
+        models: Array<{ model: string; kind: 'chat' | 'vision' | 'asr' | 'tts' | 'embedding' }>;
+      }>('/models/discover', {
+        method: 'POST',
+        body: payload,
+      }),
+    test: (payload: {
+      baseUrl: string;
+      apiKey?: string;
+      model: string;
+      kind?: 'chat' | 'vision' | 'asr' | 'tts' | 'embedding';
+      tokenParam?: 'max_completion_tokens' | 'max_tokens';
+    }) =>
+      requestJson<{
+        ok: boolean;
+        latencyMs: number;
+        endpoint: string;
+        model: string;
+        kind: string;
+      }>('/models/test', {
+        method: 'POST',
+        body: payload,
+      }),
+  },
   persona: {
     get: () => requestJson<{ persona: UserPersona }>('/persona'),
     save: (persona: Partial<UserPersona>, opId: string) =>

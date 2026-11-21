@@ -18,12 +18,32 @@ export type ModelStageKey =
   | 'copilot'
   | 'embedding';
 
+export interface ModelAdvancedParams {
+  maxTokens?: string;
+  contextWindow?: string;
+  tokenParam?: 'max_completion_tokens' | 'max_tokens';
+  topP?: number;
+  stream?: boolean;
+  visionDetail?: 'auto' | 'high' | 'low';
+  asrTimestamps?: boolean;
+  asrDiarization?: boolean;
+  asrLang?: 'auto' | 'zh' | 'en';
+  ttsVoice?: string;
+  ttsSpeed?: number;
+  ttsStyle?: string;
+  ttsFormat?: 'mp3' | 'wav' | 'pcm' | 'opus';
+  embedDim?: string;
+  embedFormat?: 'float' | 'base64';
+  embedNorm?: boolean;
+}
+
 export interface StageModelConfig {
   enabledOverride: boolean;
   baseUrl: string;
   apiKey: string;
   model: string;
   temperature: number;
+  params?: ModelAdvancedParams;
 }
 
 export type ModelConfigMap = Record<ModelStageKey, StageModelConfig>;

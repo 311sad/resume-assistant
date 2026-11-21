@@ -81,6 +81,32 @@ export function hasStoredApiKeys(): boolean {
   }
 }
 
+/* ------------------------------------------------ 统一模型库（档案 + 阶段绑定） */
+
+const MODEL_LIBRARY_KEY = 'offerspec_model_library_v1';
+
+export function readModelLibraryRaw(): string | null {
+  return readItem(MODEL_LIBRARY_KEY);
+}
+
+export function writeModelLibraryRaw(value: string): void {
+  writeItem(MODEL_LIBRARY_KEY, value);
+}
+
+export function clearModelLibraryKeys(): void {
+  const raw = readItem(MODEL_LIBRARY_KEY);
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as { profiles?: Array<{ apiKey?: string }> };
+    for (const profile of parsed.profiles ?? []) {
+      if (profile && typeof profile === 'object') profile.apiKey = '';
+    }
+    writeItem(MODEL_LIBRARY_KEY, JSON.stringify(parsed));
+  } catch {
+    removeItem(MODEL_LIBRARY_KEY);
+  }
+}
+
 /* ------------------------------------------------------------------ 写幂等 */
 
 const OP_LOG_KEY = 'offerspec_op_log_v1';

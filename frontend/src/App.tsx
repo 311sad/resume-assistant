@@ -13,16 +13,26 @@ import { currentQuestionIndex, markCopilotAssist } from './domain/interviewEngin
 import { analyzeLocally } from './domain/localAnalysis';
 import { parseMarkdownToModules, renderResumeContentMd } from './domain/resumeModules';
 import {
+  ModelProfileLibrary,
+  emptyBindings,
+  emptyLibrary,
+  libraryFromLegacyConfig,
+  libraryWithClearedKeys,
+  resolveModelConfigMap,
+} from './domain/modelProfiles';
+import {
   claimOp,
   clearOpLog,
   deterministicOpId,
   getOrCreateClientId,
   hasStoredApiKeys,
   readModelConfigRaw,
+  readModelLibraryRaw,
   readWorkspaceJson,
   resetClientId,
   sessionOpId,
   writeModelConfigRaw,
+  writeModelLibraryRaw,
   writeWorkspaceJson,
 } from './stores/workspace';
 import {
@@ -30,7 +40,6 @@ import {
   INITIAL_EXEMPLARS,
   INITIAL_INTERVIEW_QUESTIONS,
   INITIAL_MISTAKES,
-  INITIAL_MODEL_CONFIG,
   INITIAL_PERSONA,
   INITIAL_RESUMES,
   INITIAL_RESUME_VERSIONS,
@@ -55,7 +64,6 @@ import {
   InterviewSkill,
   MistakeItem,
   ModelConfigMap,
-  ModelStageKey,
   NavTab,
   ResumeDocument,
   ResumeModules,
@@ -74,20 +82,39 @@ function readInitialTab(): NavTab {
   return 'resume';
 }
 
-function readInitialModelConfig(): ModelConfigMap {
-  const raw = readModelConfigRaw();
-  if (!raw) return INITIAL_MODEL_CONFIG;
-  try {
-    const parsed = JSON.parse(raw) as Partial<ModelConfigMap>;
-    const next: ModelConfigMap = { ...INITIAL_MODEL_CONFIG };
-    for (const key of Object.keys(next) as ModelStageKey[]) {
-      const stored = parsed[key];
-      if (stored) next[key] = { ...next[key], ...stored };
+/** 本机模型库：优先读新结构，其次迁移用户旧配置；首次使用默认留空由用户自行添加供应商 */
+function readInitialModelLibrary(): ModelProfileLibrary {
+  const libraryRaw = readModelLibraryRaw();
+  if (libraryRaw) {
+    try {
+      const parsed = JSON.parse(libraryRaw) as Partial<ModelProfileLibrary>;
+      if (Array.isArray(parsed.profiles)) {
+        return {
+          profiles: parsed.profiles,
+          bindings: { ...emptyBindings(), ...parsed.bindings },
+          vendors: Array.isArray(parsed.vendors) ? parsed.vendors : undefined,
+        };
+      }
+    } catch {
+      // 结构损坏时回落空库
     }
-    return next;
-  } catch {
-    return INITIAL_MODEL_CONFIG;
   }
+
+  const legacyRaw = readModelConfigRaw();
+  if (legacyRaw) {
+    try {
+      const parsed = JSON.parse(legacyRaw) as Partial<ModelConfigMap>;
+      const hasAnyConfigured = Object.values(parsed).some(
+        (slot) => slot && (slot.apiKey?.trim() || slot.model?.trim() || slot.baseUrl?.trim()),
+      );
+      if (hasAnyConfigured) {
+        return libraryFromLegacyConfig(parsed);
+      }
+    } catch {
+      // 忽略损坏的旧配置
+    }
+  }
+  return { ...emptyLibrary(), vendors: [] };
 }
 
 export function App() {
@@ -97,7 +124,7 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>(readInitialTab);
   const [persona, setPersona] = useState<UserPersona>(INITIAL_PERSONA);
-  const [modelConfig, setModelConfig] = useState<ModelConfigMap>(readInitialModelConfig);
+  const [modelLibrary, setModelLibrary] = useState<ModelProfileLibrary>(readInitialModelLibrary);
   const [modelModalOpen, setModelModalOpen] = useState(initialModalParam === 'models');
   const [copilotHover, setCopilotHover] = useState(false);
   const [copilotPinned, setCopilotPinned] = useState(false);
@@ -299,18 +326,21 @@ export function App() {
     }
   };
 
-  const handleSaveModelConfig = (next: ModelConfigMap) => {
-    setModelConfig(next);
-    writeModelConfigRaw(JSON.stringify(next));
+  /* 阶段实际生效的配置由「模型库 + 绑定」解析，线上载荷口径不变 */
+  const modelConfig = useMemo(() => resolveModelConfigMap(modelLibrary), [modelLibrary]);
+
+  const handleSaveModelLibrary = (next: ModelProfileLibrary) => {
+    setModelLibrary(next);
+    writeModelLibraryRaw(JSON.stringify(next));
+    writeModelConfigRaw(JSON.stringify(resolveModelConfigMap(next)));
   };
 
-  /** 清除本机 Key：只清 apiKey 明文，Base URL 与模型名保留 */
+  /** 清除本机 Key：只清各档案的 apiKey 明文，Base URL 与模型名保留 */
   const handleClearStoredKeys = () => {
-    const cleared = Object.fromEntries(
-      Object.entries(modelConfig).map(([key, slot]) => [key, { ...slot, apiKey: '' }]),
-    ) as ModelConfigMap;
-    setModelConfig(cleared);
-    writeModelConfigRaw(JSON.stringify(cleared));
+    const cleared = libraryWithClearedKeys(modelLibrary);
+    setModelLibrary(cleared);
+    writeModelLibraryRaw(JSON.stringify(cleared));
+    writeModelConfigRaw(JSON.stringify(resolveModelConfigMap(cleared)));
   };
 
   const activeResume = useMemo(
@@ -1368,8 +1398,8 @@ export function App() {
 
       <ModelConfigModal
         open={modelModalOpen}
-        config={modelConfig}
-        onSave={handleSaveModelConfig}
+        library={modelLibrary}
+        onSave={handleSaveModelLibrary}
         onClearStoredKeys={handleClearStoredKeys}
         onClose={() => setModelModalOpen(false)}
       />
