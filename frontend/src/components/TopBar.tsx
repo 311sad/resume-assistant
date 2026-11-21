@@ -3,8 +3,6 @@ import {
   Copy,
   Download,
   Fingerprint,
-  PanelRightClose,
-  PanelRightOpen,
   RotateCcw,
   SlidersHorizontal,
   User,
@@ -20,8 +18,6 @@ interface TopBarProps {
   clientId: string;
   onResetClientId: () => void;
   onExportWorkspace: () => void;
-  copilotOpen: boolean;
-  onToggleCopilot: () => void;
   onOpenModelConfig: () => void;
 }
 
@@ -46,8 +42,6 @@ export function TopBar({
   clientId,
   onResetClientId,
   onExportWorkspace,
-  copilotOpen,
-  onToggleCopilot,
   onOpenModelConfig,
 }: TopBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
@@ -115,7 +109,9 @@ export function TopBar({
           <span className="brand-mark" aria-hidden="true" />
           <span className="brand-name">OfferSpec</span>
         </button>
+      </div>
 
+      <div className="topbar-center">
         <nav ref={navRef} className="nav-tabs" aria-label="主功能导航">
           <span
             className="nav-pill-slider"
@@ -153,7 +149,7 @@ export function TopBar({
             onClick={() => toggleMenu('persona')}
             aria-expanded={openMenu === 'persona'}
           >
-            <User size={14} aria-hidden="true" />
+            <User size={16} aria-hidden="true" />
             {persona.configured ? (
               <>
                 <span className="persona-role-text">{persona.targetRole}</span>
@@ -263,7 +259,7 @@ export function TopBar({
             aria-label="工作区数据与身份"
             title="工作区数据"
           >
-            <Fingerprint size={15} aria-hidden="true" />
+            <Fingerprint size={17} aria-hidden="true" />
           </button>
 
           {openMenu === 'workspace' ? (
@@ -310,18 +306,8 @@ export function TopBar({
         </div>
 
         <button type="button" className="btn btn-ghost" onClick={onOpenModelConfig}>
-          <SlidersHorizontal size={14} aria-hidden="true" />
+          <SlidersHorizontal size={16} aria-hidden="true" />
           <span className="topbar-btn-label">模型配置</span>
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon-only"
-          aria-label={copilotOpen ? '收起面试助手' : '展开面试助手'}
-          aria-pressed={copilotOpen}
-          onClick={onToggleCopilot}
-        >
-          {copilotOpen ? <PanelRightClose size={16} aria-hidden="true" /> : <PanelRightOpen size={16} aria-hidden="true" />}
         </button>
       </div>
     </header>

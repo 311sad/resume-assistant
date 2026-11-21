@@ -1092,11 +1092,6 @@ export function App() {
         clientId={clientId}
         onResetClientId={handleResetClientId}
         onExportWorkspace={handleExportWorkspace}
-        copilotOpen={copilotOpen}
-        onToggleCopilot={() => {
-          if (copilotOpen) closeCopilotPod();
-          else openCopilotPinned();
-        }}
         onOpenModelConfig={() => setModelModalOpen(true)}
       />
 
@@ -1130,6 +1125,7 @@ export function App() {
               activeJdId={activeJdId}
               onSelectJd={setActiveJdId}
               onUpdateJdContent={handleUpdateJdContent}
+              onCreateJd={handleSaveJd}
               onOpenImportVersion={() => setImportModalState({ open: true, target: '个人简历' })}
               assistantDraft={assistantDraft}
             />
