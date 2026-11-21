@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Lock } from 'lucide-react';
 import { api, newOpId, probeBackend, streamCopilot } from './api/client';
 import { ModelConfigModal } from './components/ModelConfigModal';
 import { ImportPayload, MultimodalImportModal } from './components/MultimodalImportModal';
@@ -98,9 +99,43 @@ export function App() {
   const [persona, setPersona] = useState<UserPersona>(INITIAL_PERSONA);
   const [modelConfig, setModelConfig] = useState<ModelConfigMap>(readInitialModelConfig);
   const [modelModalOpen, setModelModalOpen] = useState(initialModalParam === 'models');
-  const [copilotOpen, setCopilotOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth > 1152 : true,
-  );
+  const [copilotHover, setCopilotHover] = useState(false);
+  const [copilotPinned, setCopilotPinned] = useState(false);
+  const [copilotComposerFocused, setCopilotComposerFocused] = useState(false);
+  const copilotLeaveTimerRef = useRef<number | null>(null);
+  const copilotOpen = copilotHover || copilotPinned || copilotComposerFocused;
+
+  const clearCopilotLeaveTimer = () => {
+    if (copilotLeaveTimerRef.current !== null) {
+      window.clearTimeout(copilotLeaveTimerRef.current);
+      copilotLeaveTimerRef.current = null;
+    }
+  };
+
+  const handleCopilotDockEnter = () => {
+    clearCopilotLeaveTimer();
+    setCopilotHover(true);
+  };
+
+  const handleCopilotDockLeave = () => {
+    clearCopilotLeaveTimer();
+    copilotLeaveTimerRef.current = window.setTimeout(() => {
+      setCopilotHover(false);
+    }, 220);
+  };
+
+  const openCopilotPinned = () => {
+    clearCopilotLeaveTimer();
+    setCopilotPinned(true);
+    setCopilotHover(true);
+  };
+
+  const closeCopilotPod = () => {
+    clearCopilotLeaveTimer();
+    setCopilotPinned(false);
+    setCopilotHover(false);
+    setCopilotComposerFocused(false);
+  };
 
   // 匿名工作区身份：首访生成、本机保存，换设备可复制找回（需在依赖它的本地持久化状态之前初始化）
   const [clientId, setClientId] = useState(getOrCreateClientId);
@@ -1058,11 +1093,14 @@ export function App() {
         onResetClientId={handleResetClientId}
         onExportWorkspace={handleExportWorkspace}
         copilotOpen={copilotOpen}
-        onToggleCopilot={() => setCopilotOpen((v) => !v)}
+        onToggleCopilot={() => {
+          if (copilotOpen) closeCopilotPod();
+          else openCopilotPinned();
+        }}
         onOpenModelConfig={() => setModelModalOpen(true)}
       />
 
-      <div className={`body-grid ${copilotOpen ? '' : 'is-copilot-closed'}`}>
+      <div className="body-grid is-copilot-floating">
         <main className="main-stage">
           {activeTab === 'resume' ? (
             <ResumeWorkspacePage
@@ -1203,7 +1241,7 @@ export function App() {
               existingMistakeQuestionTitles={mistakes.map((m) => m.mainQuestion)}
               onCommitMistakes={handleCommitMistakes}
               onAskCopilotQuestion={(title) => {
-                setCopilotOpen(true);
+                openCopilotPinned();
                 handleCopilotSend(`请针对这道复盘题再讲透底层原理：${title}`);
               }}
             />
@@ -1230,20 +1268,37 @@ export function App() {
                 }
               }}
               onAskCopilot={(m) => {
-                setCopilotOpen(true);
+                openCopilotPinned();
                 handleCopilotSend(`请用工程代码示例帮我讲透错题：${m.mainQuestion}`);
               }}
             />
           ) : null}
         </main>
 
-        {copilotOpen ? (
-          <>
-            <div
-              className="copilot-scrim"
-              aria-hidden="true"
-              onClick={() => setCopilotOpen(false)}
-            />
+        {/* 右侧镜像半圆 AI 助手能量舱（与左侧简历半圆对称，不挤压主画布宽度） */}
+        <div
+          className={`copilot-pod-dock ${copilotOpen ? 'is-open' : ''} ${
+            isStrictSessionActive ? 'is-strict-locked' : ''
+          }`}
+          onMouseEnter={handleCopilotDockEnter}
+          onMouseLeave={handleCopilotDockLeave}
+        >
+          <button
+            type="button"
+            className="copilot-arc-trigger"
+            aria-label="展开右侧 AI 伴学助手"
+            aria-expanded={copilotOpen}
+            onClick={() => (copilotOpen ? closeCopilotPod() : openCopilotPinned())}
+          >
+            {isStrictSessionActive ? (
+              <Lock size={13} className="copilot-lock-icon" aria-hidden="true" />
+            ) : (
+              <span className="copilot-star-core" aria-hidden="true" />
+            )}
+            <span className="copilot-trigger-label">AI</span>
+          </button>
+
+          <div className="copilot-pod-shell" aria-hidden={!copilotOpen}>
             <PersistentCopilot
               activeTab={activeTab}
               interviewRunning={isStrictSessionActive}
@@ -1257,10 +1312,13 @@ export function App() {
                 setAssistantDraft({ suggestionId: draftTarget.suggestionId, fieldKey: draftTarget.fieldKey, text: quote });
                 setActiveTab('resume');
               }}
-              onClose={() => setCopilotOpen(false)}
+              pinned={copilotPinned}
+              onTogglePin={() => setCopilotPinned((v) => !v)}
+              onComposerFocusChange={setCopilotComposerFocused}
+              onClose={closeCopilotPod}
             />
-          </>
-        ) : null}
+          </div>
+        </div>
       </div>
 
       <ModelConfigModal

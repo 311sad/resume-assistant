@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Lock, Send, X } from 'lucide-react';
+import { BookOpen, Lock, Pin, PinOff, Send, X } from 'lucide-react';
 import { CopilotMessage, InterviewMode, NavTab } from '../types';
 
 interface PersistentCopilotProps {
@@ -11,6 +11,9 @@ interface PersistentCopilotProps {
   onSendMessage: (text: string) => void;
   draftTargetLabel?: string | null;
   onQuickApplyDraft?: (quote: string) => void;
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  onComposerFocusChange?: (focused: boolean) => void;
   onClose?: () => void;
 }
 
@@ -26,6 +29,9 @@ export function PersistentCopilot({
   onSendMessage,
   draftTargetLabel,
   onQuickApplyDraft,
+  pinned = false,
+  onTogglePin,
+  onComposerFocusChange,
   onClose,
 }: PersistentCopilotProps) {
   const [input, setInput] = useState('');
@@ -52,29 +58,42 @@ export function PersistentCopilot({
   };
 
   return (
-    <aside className="copilot-aside" aria-label="常驻面试助手">
-      <div className="pane-toolbar">
+    <aside className={`copilot-aside ${isStrictLocked ? 'is-strict-locked' : ''}`} aria-label="常驻面试助手">
+      <div className="pane-toolbar copilot-pod-head">
         <div className="toolbar-group">
+          <span className={`copilot-star-dot ${isStrictLocked ? 'is-locked' : ''}`} aria-hidden="true" />
           <span className="list-head-title">面试助手</span>
           <span className="chip">{contextLabel}</span>
         </div>
         <div className="toolbar-group">
           <button
             type="button"
-            className="btn btn-ghost"
+            className="btn btn-compact btn-ghost"
             onClick={() => onSendMessage('系统功能怎么使用？给我一份操作引导')}
           >
             <BookOpen size={13} aria-hidden="true" />
             <span>指南</span>
           </button>
+          {onTogglePin ? (
+            <button
+              type="button"
+              className={`btn btn-compact btn-icon-only ${pinned ? 'btn-primary' : 'btn-ghost'}`}
+              title={pinned ? '取消钉住（移出自动收起）' : '钉住悬浮舱'}
+              aria-label={pinned ? '取消钉住面试助手' : '钉住面试助手'}
+              aria-pressed={pinned}
+              onClick={onTogglePin}
+            >
+              {pinned ? <PinOff size={13} aria-hidden="true" /> : <Pin size={13} aria-hidden="true" />}
+            </button>
+          ) : null}
           {onClose ? (
             <button
               type="button"
-              className="btn btn-ghost btn-icon-only copilot-drawer-close"
+              className="btn btn-compact btn-ghost btn-icon-only copilot-pod-close"
               aria-label="收起面试助手"
               onClick={onClose}
             >
-              <X size={15} aria-hidden="true" />
+              <X size={14} aria-hidden="true" />
             </button>
           ) : null}
         </div>
@@ -133,6 +152,8 @@ export function PersistentCopilot({
           }
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          onFocus={() => onComposerFocusChange?.(true)}
+          onBlur={() => onComposerFocusChange?.(false)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
