@@ -7,7 +7,7 @@ import {
   SlidersHorizontal,
   User,
 } from 'lucide-react';
-import { CareerStage, NavTab, UserPersona } from '../types';
+import { AppRunMode, CareerStage, NavTab, UserPersona } from '../types';
 
 interface TopBarProps {
   activeTab: NavTab;
@@ -19,6 +19,7 @@ interface TopBarProps {
   onResetClientId: () => void;
   onExportWorkspace: () => void;
   onOpenModelConfig: () => void;
+  runMode: AppRunMode;
 }
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
@@ -43,6 +44,7 @@ export function TopBar({
   onResetClientId,
   onExportWorkspace,
   onOpenModelConfig,
+  runMode,
 }: TopBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [copyNotice, setCopyNotice] = useState('');
@@ -305,9 +307,15 @@ export function TopBar({
           ) : null}
         </div>
 
-        <button type="button" className="btn btn-ghost" onClick={onOpenModelConfig}>
-          <SlidersHorizontal size={16} aria-hidden="true" />
-          <span className="topbar-btn-label">模型配置</span>
+        <button
+          type="button"
+          className={`btn btn-ghost mode-status-btn ${runMode === 'usage' ? 'is-usage' : 'is-demo'}`}
+          onClick={onOpenModelConfig}
+          title={runMode === 'usage' ? '当前为使用模式（点击配置模型）' : '当前为展示模式（配置模型 API 后切入使用模式）'}
+        >
+          <span className="mode-status-dot" aria-hidden="true" />
+          <SlidersHorizontal size={15} aria-hidden="true" />
+          <span className="topbar-btn-label">{runMode === 'usage' ? '使用模式' : '展示模式'}</span>
         </button>
       </div>
     </header>

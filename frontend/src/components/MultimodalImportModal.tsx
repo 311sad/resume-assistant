@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { FileUp, ScanEye, X } from 'lucide-react';
+import { FileUp, ScanEye, Sparkles, X } from 'lucide-react';
+import { api, newOpId } from '../api/client';
+import { ModelConfigMap } from '../types';
 import { DualModeMdEditor } from './DualModeMdEditor';
 import { ParsedFile } from '../utils/browserParser';
 
@@ -19,8 +21,21 @@ interface MultimodalImportModalProps {
   defaultFileName: string;
   defaultJobRole: string;
   needsJobRole?: boolean;
+  backendLive?: boolean;
+  canUseVisionApi?: boolean;
+  modelConfig?: ModelConfigMap;
+  onOpenModelConfig?: () => void;
   onConfirm: (payload: ImportPayload) => void;
   onClose: () => void;
+}
+
+function dataUrlToFile(dataUrl: string, filename: string): File {
+  const [header, b64] = dataUrl.split(',');
+  const mime = header?.match(/data:([^;]+)/)?.[1] ?? 'image/jpeg';
+  const binary = atob(b64 ?? '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new File([bytes], filename, { type: mime });
 }
 
 export function MultimodalImportModal({
@@ -30,6 +45,10 @@ export function MultimodalImportModal({
   defaultFileName,
   defaultJobRole,
   needsJobRole = true,
+  backendLive = false,
+  canUseVisionApi = false,
+  modelConfig,
+  onOpenModelConfig,
   onConfirm,
   onClose,
 }: MultimodalImportModalProps) {
@@ -41,6 +60,8 @@ export function MultimodalImportModal({
   const [viewMode, setViewMode] = useState<'rich' | 'source'>('rich');
   const [parse, setParse] = useState<ParsedFile | null>(null);
   const [parsing, setParsing] = useState(false);
+  const [ocrRunning, setOcrRunning] = useState(false);
+  const [ocrNotice, setOcrNotice] = useState('');
   const [parseError, setParseError] = useState('');
   const [dragOver, setDragOver] = useState(false);
 
@@ -59,6 +80,7 @@ export function MultimodalImportModal({
     setFileName(file.name);
     setAssetTitle((prev) => prev || file.name.replace(/\.[^.]+$/, ''));
     setParseError('');
+    setOcrNotice('');
     setParsing(true);
     try {
       const { parseFile } = await import('../utils/browserParser');
@@ -71,6 +93,40 @@ export function MultimodalImportModal({
       setParsing(false);
       setParse(null);
       setParseError(err instanceof Error ? err.message : '解析失败');
+    }
+  };
+
+  /** 视觉 OCR 通道：页图先上传 Storage 换取 storage_keys[]，再调用 /parse/vision-ocr */
+  const handleRunVisionOcr = async () => {
+    if (!parse || parse.scannedPages.length === 0 || ocrRunning) return;
+    if (!backendLive || !canUseVisionApi || !modelConfig) {
+      setOcrNotice('当前为展示模式或未配置视觉模型（VLM），请先在模型配置中配置视觉槽位，或直接手动粘贴正文。');
+      return;
+    }
+    setOcrRunning(true);
+    setOcrNotice(`正在上传 ${parse.scannedPages.length} 页图像并调用视觉模型转写…`);
+    try {
+      const storageKeys: string[] = [];
+      for (const shot of parse.scannedPages.slice(0, 5)) {
+        const imgFile = dataUrlToFile(shot.dataUrl, `${fileName.replace(/\.[^.]+$/, '')}-p${shot.page}.jpg`);
+        const uploaded = await api.storage.upload(imgFile, newOpId(`ocr-up-p${shot.page}`));
+        storageKeys.push(uploaded.storage_key);
+      }
+      const res = await api.parse.visionOcr(
+        { storage_keys: storageKeys, file_name: fileName },
+        newOpId('ocr-run'),
+        modelConfig,
+      );
+      if (res.markdown.trim()) {
+        setMarkdown(res.markdown.trim());
+        setOcrNotice(`视觉转写完成（共 ${storageKeys.length} 页），请校对正文后确认导入`);
+      } else {
+        setOcrNotice('视觉模型未返回有效正文，请手动补全后再导入');
+      }
+    } catch (err) {
+      setOcrNotice(`视觉转写失败：${err instanceof Error ? err.message : '请检查视觉模型配置或网络状态'}`);
+    } finally {
+      setOcrRunning(false);
     }
   };
 
@@ -247,20 +303,49 @@ export function MultimodalImportModal({
               ) : null}
 
               {parse?.scannedPages.length ? (
-                <div className="tag-row">
-                  {parse.scannedPages.map((shot) => (
-                    <figure key={shot.page} className="page-shot">
-                      <img src={shot.dataUrl} alt={`第 ${shot.page} 页扫描图`} />
-                      <figcaption className="meta-mono">p{shot.page}</figcaption>
-                    </figure>
-                  ))}
+                <>
+                  <div className="tag-row">
+                    {parse.scannedPages.map((shot) => (
+                      <figure key={shot.page} className="page-shot">
+                        <img src={shot.dataUrl} alt={`第 ${shot.page} 页扫描图`} />
+                        <figcaption className="meta-mono">p{shot.page}</figcaption>
+                      </figure>
+                    ))}
+                  </div>
+                  <div className="action-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={ocrRunning}
+                      onClick={() => void handleRunVisionOcr()}
+                    >
+                      <Sparkles size={14} aria-hidden="true" />
+                      <span>
+                        {ocrRunning
+                          ? '视觉转写中…'
+                          : `视觉模型转写（${parse.scannedPages.length} 页）`}
+                      </span>
+                    </button>
+                    {(!backendLive || !canUseVisionApi) && onOpenModelConfig ? (
+                      <button type="button" className="btn btn-ghost" onClick={onOpenModelConfig}>
+                        配置视觉模型
+                      </button>
+                    ) : null}
+                  </div>
+                </>
+              ) : null}
+
+              {ocrNotice ? (
+                <div className="risk-banner">
+                  <span className="kv-key">视觉通道</span>
+                  <span>{ocrNotice}</span>
                 </div>
               ) : null}
 
-              {parse?.channel === 'vision_api' && !markdown.trim() ? (
+              {parse?.channel === 'vision_api' && !markdown.trim() && !ocrNotice ? (
                 <div className="risk-banner">
                   <span className="kv-key">待转写</span>
-                  <span>当前页面无文本层，请粘贴识别文本或接入视觉模型后再确认。</span>
+                  <span>当前页面无文本层，可点击「视觉模型转写」或手动粘贴正文后再确认。</span>
                 </div>
               ) : null}
 

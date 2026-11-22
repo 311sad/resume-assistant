@@ -1,11 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ChevronDown, ChevronRight, FileUp, Search, Trash2, X } from 'lucide-react';
+import { api } from '../api/client';
 import { ExperienceCollectionWorkspace } from '../components/ExperienceCollectionWorkspace';
 import { groupExemplarsByDoc } from '../domain/exemplarDocs';
 import { searchBagu } from '../domain/localRetrieval';
-import { BaguChunk, ExemplarChunk, InterviewSkill, TargetJd } from '../types';
+import { BaguChunk, ExemplarChunk, InterviewSkill, ModelConfigMap, TargetJd } from '../types';
 
 interface KnowledgeCenterPageProps {
   exemplars: ExemplarChunk[];
@@ -27,6 +28,9 @@ interface KnowledgeCenterPageProps {
   onDeleteJd: (jdId: string) => void;
   assetNote?: string;
   onOpenImportAsset: (assetType: '模范简历' | '大厂面经' | '八股文切片' | '目标JD') => void;
+  backendLive?: boolean;
+  canUseSkillApi?: boolean;
+  modelConfig?: ModelConfigMap;
 }
 
 type AssetTab = 'exemplars' | 'skills' | 'bagu' | 'jd';
@@ -62,6 +66,9 @@ export function KnowledgeCenterPage({
   onDeleteJd,
   assetNote,
   onOpenImportAsset,
+  backendLive = false,
+  canUseSkillApi = false,
+  modelConfig,
 }: KnowledgeCenterPageProps) {
   const [subTab, setSubTab] = useState<AssetTab>('exemplars');
   const [roleFilter, setRoleFilter] = useState<string>('全部');
@@ -70,8 +77,39 @@ export function KnowledgeCenterPage({
   const [baguTreeQuery, setBaguTreeQuery] = useState('');
   const [collapsedRoles, setCollapsedRoles] = useState<Record<string, boolean>>({});
   const [baguQuery, setBaguQuery] = useState('');
+  const [remoteHits, setRemoteHits] = useState<Array<{ id: string; score: number; matchedTerms: string[] }> | null>(
+    null,
+  );
   const [expandedBaguId, setExpandedBaguId] = useState<string>(baguChunks[0]?.id ?? '');
   const [editingJdId, setEditingJdId] = useState<string>('');
+
+  // 后端在线时，八股检索优先走 /api/v1/knowledge/search（Hybrid RAG / 服务端 BM25）；离线自动回落本地检索
+  useEffect(() => {
+    const q = baguQuery.trim();
+    if (!q || !backendLive) {
+      setRemoteHits(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const targetRole = roleFilter !== '全部' ? roleFilter : defaultJobRole || 'AI Agent 开发';
+      void api.knowledge
+        .searchBagu({ query: q, job_role: targetRole, top_k: 12 }, modelConfig)
+        .then((res) => {
+          if (cancelled) return;
+          setRemoteHits(
+            res.hits.map((h) => ({ id: h.id, score: h.score, matchedTerms: h.matchedTerms ?? [] })),
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteHits(null);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [baguQuery, backendLive, roleFilter, defaultJobRole, modelConfig]);
 
   const exemplarDocs = useMemo(() => groupExemplarsByDoc(exemplars), [exemplars]);
 
@@ -133,9 +171,13 @@ export function KnowledgeCenterPage({
 
   const baguScoreById = useMemo(() => {
     const map = new Map<string, { score: number; matched: string[] }>();
+    if (remoteHits) {
+      for (const hit of remoteHits) map.set(hit.id, { score: hit.score, matched: hit.matchedTerms });
+      return map;
+    }
     for (const hit of baguSearch?.hits ?? []) map.set(hit.doc.id, { score: hit.score, matched: hit.matchedTerms });
     return map;
-  }, [baguSearch]);
+  }, [baguSearch, remoteHits]);
 
   const visibleBagu = useMemo(() => {
     const byCategory = !baguSelection
@@ -327,6 +369,9 @@ export function KnowledgeCenterPage({
           onImportPostToCollection={onImportPostToCollection}
           onLaunchSkillInterview={onLaunchSkillInterview}
           onLaunchOriginalPractice={onLaunchOriginalPractice}
+          backendLive={backendLive}
+          canUseSkillApi={canUseSkillApi}
+          modelConfig={modelConfig}
         />
       ) : subTab === 'bagu' ? (
         <div className="bagu-split">

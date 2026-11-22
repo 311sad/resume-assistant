@@ -44,6 +44,7 @@ const HR_ONLY_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const TOC_HEADING_RE = /^##\s*(?:目录|索引|contents|table of contents)\s*$/i;
 const FOOTER_NOTE_RE = /^\*本题库持续更新.*\*$/;
 const RELATIVE_IMG_RE = /!\[([^\]]*)\]\((?!https?:\/\/|data:)[^)]+\)/g;
+const RELATIVE_LINK_RE = /\[([^\]]+)\]\((?!https?:\/\/|mailto:|#|data:)[^)]+\)/g;
 
 function cleanCategoryTitle(raw: string): string {
   return raw
@@ -208,7 +209,10 @@ export function chunkBaguMarkdown(
       hasQNumberedH3 = true;
     }
 
-    const sanitizedLine = rawLine.replace(RELATIVE_IMG_RE, '').trimEnd();
+    const sanitizedLine = rawLine
+      .replace(RELATIVE_IMG_RE, '')
+      .replace(RELATIVE_LINK_RE, '$1')
+      .trimEnd();
     cleanedLines.push(sanitizedLine);
   }
 

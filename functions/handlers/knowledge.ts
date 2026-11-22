@@ -11,6 +11,7 @@
 import { chunkBaguMarkdown } from '../_shared/bagu_chunker.ts';
 import { clearIndexCache, filterByJobRole, searchHybrid, type HybridDoc } from '../_shared/hybrid_rag.ts';
 import { deterministicOpId, runIdempotent } from '../_shared/ops.ts';
+import { buildSkillDistillPrompt, extractJsonObject } from '../_shared/prompts.ts';
 import {
   ApiError,
   jsonOk,
@@ -405,6 +406,87 @@ export async function createSkill(ctx: HandlerCtx): Promise<unknown> {
     },
   );
   return jsonOk({ ...outcome.result, replayed: outcome.replayed }, 201);
+}
+
+export async function updateSkill(ctx: HandlerCtx): Promise<unknown> {
+  const skillId = ctx.req.params.id;
+  const body = readBodyObject(ctx.req.body);
+  const name = requireString(body.name, 'name');
+  const company = typeof body.company === 'string' && body.company.trim() ? body.company.trim() : name;
+  const jobRole = requireString(body.job_role ?? body.jobRole, 'job_role');
+  const rawContentMd =
+    typeof (body.raw_content_md ?? body.rawContentMd ?? body.rawExcerpt) === 'string'
+      ? String(body.raw_content_md ?? body.rawContentMd ?? body.rawExcerpt)
+      : '';
+  const skillConfig =
+    body.skill_config && typeof body.skill_config === 'object'
+      ? (body.skill_config as Record<string, unknown>)
+      : {
+          posts: Array.isArray(body.posts) ? body.posts : [],
+          skillGenerated: body.skillGenerated === true,
+          skillUpdatedAt: typeof body.skillUpdatedAt === 'string' ? body.skillUpdatedAt : undefined,
+          projectWeight: typeof body.projectWeight === 'number' ? body.projectWeight : 60,
+          baguWeight: typeof body.baguWeight === 'number' ? body.baguWeight : 40,
+          styleTone: typeof body.styleTone === 'string' ? body.styleTone : '',
+          followupRules: Array.isArray(body.followupRules) ? body.followupRules : [],
+          hotTopics: Array.isArray(body.hotTopics) ? body.hotTopics : [],
+        };
+
+  const row: InterviewSkillRow = {
+    id: skillId,
+    client_id: ctx.clientId,
+    name,
+    company,
+    job_role: jobRole,
+    raw_content_md: rawContentMd,
+    skill_config_json: skillConfig,
+    storage_key: typeof body.storage_key === 'string' ? body.storage_key : null,
+  };
+  await ctx.services.knowledge.insertSkill(row);
+  return { item: toSkillView(row), updated: true };
+}
+
+export async function distillSkill(ctx: HandlerCtx): Promise<unknown> {
+  const body = readBodyObject(ctx.req.body);
+  const name = requireString(body.name, 'name');
+  const company = typeof body.company === 'string' && body.company.trim() ? body.company.trim() : name;
+  const jobRole = requireString(body.job_role ?? body.jobRole, 'job_role');
+  const postsMd = requireString(body.postsMd ?? body.rawContentMd, 'postsMd');
+
+  const res = await ctx.llm.chat({
+    stage: 'resume_analysis',
+    jsonMode: true,
+    messages: buildSkillDistillPrompt({ name, company, jobRole, postsMd }),
+    meta: { kind: 'skill_distill', name, company, jobRole },
+  });
+
+  const parsed = (extractJsonObject(res.text) ?? {}) as Record<string, unknown>;
+  const rawProject = Number(parsed.projectWeight);
+  const projectWeight =
+    Number.isFinite(rawProject) && rawProject >= 0 && rawProject <= 100 ? Math.round(rawProject) : 60;
+  const baguWeight = 100 - projectWeight;
+  const styleTone =
+    typeof parsed.styleTone === 'string' && parsed.styleTone.trim()
+      ? parsed.styleTone.trim()
+      : '深挖项目架构权衡与底层原理';
+  const followupRules = Array.isArray(parsed.followupRules)
+    ? parsed.followupRules.map((r) => String(r).trim()).filter(Boolean).slice(0, 6)
+    : [];
+  const hotTopics = Array.isArray(parsed.hotTopics)
+    ? parsed.hotTopics.map((t) => String(t).trim()).filter(Boolean).slice(0, 10)
+    : [];
+
+  return {
+    skill: {
+      projectWeight,
+      baguWeight,
+      styleTone,
+      followupRules,
+      hotTopics,
+    },
+    engine: res.engine,
+    model: res.model,
+  };
 }
 
 export async function deleteSkill(ctx: HandlerCtx): Promise<unknown> {

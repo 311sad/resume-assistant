@@ -35,6 +35,7 @@ export async function evaluateInterviewQuestion(ctx: HandlerCtx): Promise<unknow
         .map((t) => String(t.content ?? ''))
         .join('\n\n');
 
+      const persona = await ctx.services.personas.get(ctx.clientId);
       const llmRes = await ctx.llm.chat({
         stage: 'evaluator',
         jsonMode: true,
@@ -49,6 +50,7 @@ export async function evaluateInterviewQuestion(ctx: HandlerCtx): Promise<unknow
           followedRounds: q.followup_count,
           practiceFlags: q.practice_flags_json,
           jobRole: found.session.job_role,
+          stage: persona?.stage,
         }),
         meta: { kind: 'evaluate', isSkipped: q.is_skipped, answer, chunk },
       });
@@ -142,24 +144,35 @@ export async function getEvaluation(ctx: HandlerCtx): Promise<unknown> {
   return {
     session: {
       id: found.session.id,
+      resumeVersionId: found.session.resume_version_id,
+      jdId: found.session.jd_id,
+      skillIds: found.session.skill_ids_json ?? [],
       mode: found.session.mode,
+      analysisMode: found.session.analysis_mode,
+      jobRole: found.session.job_role,
+      questionCount: found.session.total_questions,
+      followupLimit: found.session.max_followups,
       status: found.session.status,
-      overallScore: found.session.overall_score,
+      overallScore: found.session.overall_score ?? undefined,
       evalSummary: found.session.eval_summary_json,
+      createdAt: found.session.created_at,
     },
     questions: found.questions.map((q) => ({
       id: q.id,
       seqIndex: q.seq_index,
       questionType: q.question_type,
+      prepared: q.prepared,
       mainQuestion: q.main_question_text ?? '',
       sourceTrace: q.source_trace_json,
       boundBaguChunkId: q.bound_bagu_chunk_id ?? '',
       followupCount: q.followup_count,
       followupLimit: q.followup_limit,
       isSkipped: q.is_skipped,
-      practiceFlags: q.practice_flags_json,
-      qaThread: q.qa_thread_json,
-      evalResult: q.eval_result_json,
+      viewedAnalysisInPractice: q.viewed_analysis_in_practice,
+      practiceFlags: q.practice_flags_json ?? [],
+      pendingAction: q.pending_action,
+      qaThread: q.qa_thread_json ?? [],
+      evalResult: q.eval_result_json ?? undefined,
     })),
   };
 }

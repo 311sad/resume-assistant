@@ -12,7 +12,21 @@ import {
   type HybridDoc,
 } from '../../functions/_shared/hybrid_rag.ts';
 import { OpConflictError, STALE_PENDING_MS, runIdempotent, type OpRecord, type OpStore } from '../../functions/_shared/ops.ts';
-import { stripReferenceAnswer } from '../../functions/_shared/prompts.ts';
+import {
+  buildEvaluatorPrompt,
+  buildInterviewerQuestionPrompt,
+  buildResumeAnalysisPrompt,
+  buildSkillDistillPrompt,
+  stripReferenceAnswer,
+} from '../../functions/_shared/prompts.ts';
+import { chunkBaguMarkdown } from '../../functions/_shared/bagu_chunker.ts';
+import { createLlmRouter, createRateLimiter } from '../../functions/_shared/llm_router.ts';
+import { createDispatcher } from '../../functions/index.ts';
+import { createWebHandler } from '../../functions/web_adapter.ts';
+import { normalizeExtractedModules } from '../../functions/handlers/resumes.ts';
+import { parseVisionOcr } from '../../functions/handlers/parse.ts';
+import type { HandlerCtx } from '../../functions/context.ts';
+import type { Services, StoragePort, StoredObject } from '../../functions/services.ts';
 import {
   applyFieldPatches,
   countPlaceholders,
@@ -375,6 +389,319 @@ check(
   '空条目与空模块不渲染、不占简历位置且不进模范召回',
   emptyRendered === '' && emptyChunks.length === 0,
   { emptyRendered, emptyChunks },
+);
+
+/* ------------------------------------------- 4. 分块分析 Prompt、抽取兜底与模式路由 */
+
+const sectionPrompt = buildResumeAnalysisPrompt({
+  scope: 'section',
+  contentMd: '负责 RAG 检索优化',
+  targetRole: 'AI Agent 开发',
+  stage: '校招正式批',
+  jdText: '熟悉 Hybrid RAG 与评测体系',
+  mode: 'jd_targeted',
+  moduleKey: 'project',
+  moduleLabel: '项目经历',
+  itemId: 'proj-1',
+  itemTitle: '企业知识库 Agent',
+  entryFields: [{ key: 'highlights', label: '核心成果', value: '提升了检索效果' }],
+  exemplars: [{ id: 'ex-1', title: '模范项目切片', contentMd: '离线评测集 Recall@5 从 68% 提升至 86%' }],
+});
+const sectionUserText = String(sectionPrompt[1]?.content ?? '');
+check(
+  '分块分析 Prompt 正确注入模范切片、模块条目、阶段与 JD',
+  sectionUserText.includes('模范项目切片') &&
+    sectionUserText.includes('Recall@5') &&
+    sectionUserText.includes('moduleKey=project') &&
+    sectionUserText.includes('校招正式批') &&
+    sectionUserText.includes('Hybrid RAG'),
+  sectionUserText.slice(0, 300),
+);
+
+const fallbackExtract = normalizeExtractedModules('这不是合法JSON', '原始简历内容：熟悉 LangGraph 与 MCP');
+const fallbackEntry = fallbackExtract.modules.modules.find((m) => m.moduleKey === 'extras')?.entries[0];
+check(
+  '简历抽取失败时把原文完整兜底落入 extras 且不丢内容',
+  fallbackExtract.fallbackToExtras === true &&
+    Boolean(fallbackEntry?.fields.content?.includes('熟悉 LangGraph 与 MCP')),
+  { fallbackToExtras: fallbackExtract.fallbackToExtras, content: fallbackEntry?.fields.content },
+);
+
+const stubRouterNoKey = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  {},
+  { chat: new Map([['resume_analysis', () => '{"ok":true}']]), embed: new Map() },
+);
+const stubOut = await stubRouterNoKey.chat({
+  stage: 'resume_analysis',
+  messages: [{ role: 'user', content: 'test' }],
+});
+check('无客户端 Key 且服务端 stub 时走展示模式 stub', stubOut.engine === 'stub');
+
+const resolvedWithClientKey = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  { default: { baseUrl: 'https://example.invalid/v1', model: 'demo-model', apiKey: 'sk-test-local' } },
+  { chat: new Map([['resume_analysis', () => '{"ok":true}']]), embed: new Map() },
+).resolve('resume_analysis');
+check(
+  '客户端提供真实配置时即使服务端默认 stub 也识别为 request 凭据',
+  resolvedWithClientKey.keySource === 'request' && resolvedWithClientKey.hasKey === true,
+  resolvedWithClientKey,
+);
+
+/* ------------------------------------------- 5. 面试官与批改器阶段校准 Prompt */
+
+const followupPrompt = buildInterviewerQuestionPrompt({
+  jobRole: 'AI Agent 开发',
+  stage: '校招正式批',
+  mode: 'strict',
+  skillLabels: ['RAG 检索'],
+  referenceChunk: {
+    title: 'Hybrid RAG',
+    category: '检索',
+    contentMd: '**考察点**\nRRF 融合\n\n**示例答案**\n不应泄露这段标准答案',
+  },
+  resumeDigest: '优化过召回率',
+  round: 1,
+  previousQuestion: '如何做混合检索？',
+  previousAnswer: '用了 BM25 加向量',
+});
+check(
+  '追问 Prompt 含 action 约束、阶段校准且实战剥离示例答案',
+  String(followupPrompt[0]?.content ?? '').includes('"action"') &&
+    String(followupPrompt[0]?.content ?? '').includes('校招正式批') &&
+    !String(followupPrompt[1]?.content ?? '').includes('不应泄露这段标准答案'),
+  followupPrompt,
+);
+
+const evalPrompt = buildEvaluatorPrompt({
+  stem: '如何设计 RRF 融合？',
+  answer: '用 1/(k+rank) 合并 BM25 与向量名次',
+  referenceChunk: { title: 'Hybrid RAG', category: '检索', contentMd: 'RRF 公式与权重' },
+  followedRounds: 1,
+  practiceFlags: [],
+  jobRole: 'AI Agent 开发',
+  stage: '日常实习',
+});
+check(
+  '批改 Prompt 注入求职阶段校准标准',
+  String(evalPrompt[0]?.content ?? '').includes('日常实习'),
+  evalPrompt[0]?.content,
+);
+
+/* ------------------------------------------- 6. 视觉 OCR 通道与 5 页硬护栏 */
+
+const memFiles = new Map<string, { meta: StoredObject; bytes: Uint8Array }>();
+const ocrStorage: StoragePort = {
+  async put({ clientId, filename, contentType, bytes }) {
+    const storage_key = `uploads/${clientId}/${filename}`;
+    const meta: StoredObject = { storage_key, client_id: clientId, filename, content_type: contentType, size: bytes.byteLength };
+    memFiles.set(storage_key, { meta, bytes });
+    return meta;
+  },
+  async get(clientId, key) {
+    const hit = memFiles.get(key);
+    return hit && hit.meta.client_id === clientId ? hit : null;
+  },
+};
+let ocrCalls = 0;
+const ocrServices = {
+  storage: ocrStorage,
+  ops: new MemoryOpStore(),
+} as unknown as Services;
+
+const ocrRouter = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  {},
+  {
+    chat: new Map([
+      [
+        'vision_ocr',
+        () => {
+          ocrCalls += 1;
+          return '```markdown\n# 张三\n- 熟练掌握 LangGraph\n```';
+        },
+      ],
+    ]),
+    embed: new Map(),
+  },
+);
+
+const put1 = await ocrServices.storage.put({
+  clientId: 'cid-ocr-a',
+  filename: 'p1.jpg',
+  contentType: 'image/jpeg',
+  bytes: new Uint8Array([0xff, 0xd8, 0xff]),
+});
+const put2 = await ocrServices.storage.put({
+  clientId: 'cid-ocr-a',
+  filename: 'p2.jpg',
+  contentType: 'image/jpeg',
+  bytes: new Uint8Array([0xff, 0xd8, 0xff]),
+});
+
+const makeOcrCtx = (clientId: string, body: unknown): HandlerCtx => ({
+  req: { method: 'POST', path: '/parse/vision-ocr', query: {}, headers: {}, body, params: {} },
+  clientId,
+  services: ocrServices,
+  llm: ocrRouter,
+  interviewMode: 'practice',
+});
+
+let overLimitCode = '';
+try {
+  await parseVisionOcr(makeOcrCtx('cid-ocr-a', { storage_keys: ['k1', 'k2', 'k3', 'k4', 'k5', 'k6'] }));
+} catch (err) {
+  overLimitCode = (err as { code?: string }).code ?? '';
+}
+check('视觉 OCR 超过 5 页直接返回 VALIDATION_FAILED', overLimitCode === 'VALIDATION_FAILED', overLimitCode);
+
+let crossTenantCode = '';
+try {
+  await parseVisionOcr(makeOcrCtx('cid-ocr-b', { storage_keys: [put1.storage_key] }));
+} catch (err) {
+  crossTenantCode = (err as { code?: string }).code ?? '';
+}
+check('视觉 OCR 拒绝跨工作区读取 storage_key（404）', crossTenantCode === 'NOT_FOUND', crossTenantCode);
+
+const ocrRes1 = (await parseVisionOcr(
+  makeOcrCtx('cid-ocr-a', { storage_keys: [put1.storage_key, put2.storage_key], op_id: 'ocr-op-1' }),
+)) as { markdown: string; pageCount: number; replayed: boolean };
+const ocrRes2 = (await parseVisionOcr(
+  makeOcrCtx('cid-ocr-a', { storage_keys: [put1.storage_key, put2.storage_key], op_id: 'ocr-op-1' }),
+)) as { markdown: string; pageCount: number; replayed: boolean };
+check(
+  '视觉 OCR 解包围栏返回标准 Markdown 且同 op_id 幂等回放不二次调模型',
+  ocrRes1.markdown.startsWith('# 张三') &&
+    ocrRes1.pageCount === 2 &&
+    ocrRes1.replayed === false &&
+    ocrRes2.replayed === true &&
+    ocrCalls === 1,
+  { ocrRes1, ocrRes2, ocrCalls },
+);
+
+/* ------------------------------------------- 7. 相对链接清洗、Skill 提炼与流式输出 */
+
+const chunkedWithLinks = chunkBaguMarkdown(
+  '## 基础\n\n### Q1: Promise 检查\n详见 [源码审计](../SOURCE_AUDIT.md) 与 [外链](https://example.com) 及 [页内锚点](#top)。\n',
+  { jobRole: '前端开发', sourceDoc: 'test.md' },
+);
+const cleanedBody = chunkedWithLinks[0]?.content_md ?? '';
+check(
+  '八股切片器剥除相对路径悬挂链接并保留文字、外链与锚点',
+  cleanedBody.includes('源码审计') &&
+    !cleanedBody.includes('../SOURCE_AUDIT.md') &&
+    cleanedBody.includes('https://example.com') &&
+    cleanedBody.includes('#top'),
+  cleanedBody,
+);
+
+const distillPrompt = buildSkillDistillPrompt({
+  name: '字节 AI Agent 面经集',
+  company: '字节跳动',
+  jobRole: 'AI Agent 开发',
+  postsMd: '一面问了 Hybrid RAG 召回和 LangGraph 状态机恢复',
+});
+check(
+  'Skill 提炼 Prompt 注入公司、岗位与面经原文',
+  String(distillPrompt[1]?.content ?? '').includes('字节跳动') &&
+    String(distillPrompt[1]?.content ?? '').includes('LangGraph'),
+  distillPrompt[1]?.content,
+);
+
+const streamRouter = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  {},
+  { chat: new Map([['copilot', () => '这是一段用于测试流式分段输出的常驻助手回复内容。']]), embed: new Map() },
+);
+const streamPieces: string[] = [];
+for await (const delta of streamRouter.chatStream({
+  stage: 'copilot',
+  messages: [{ role: 'user', content: 'hi' }],
+})) {
+  streamPieces.push(delta);
+}
+check(
+  'llm_router.chatStream 正常分段吐字并完整拼接',
+  streamPieces.length >= 2 && streamPieces.join('') === '这是一段用于测试流式分段输出的常驻助手回复内容。',
+  streamPieces,
+);
+
+/* ------------------------------------------- 8. 默认 Key 限流与 Web Fetch 适配 */
+
+const limiter = createRateLimiter(2, 60_000);
+limiter.consume('ip1:cid1');
+limiter.consume('ip1:cid1');
+let rateErrCode = '';
+let rateRetryable = false;
+try {
+  limiter.consume('ip1:cid1');
+} catch (err) {
+  rateErrCode = (err as { code?: string }).code ?? '';
+  rateRetryable = Boolean((err as { retryable?: boolean }).retryable);
+}
+check('默认 Key 限流器超限抛出 RATE_LIMITED 且 retryable=true', rateErrCode === 'RATE_LIMITED' && rateRetryable, {
+  rateErrCode,
+  rateRetryable,
+});
+// 不同工作区互不干扰
+let otherOk = true;
+try {
+  limiter.consume('ip2:cid2');
+} catch {
+  otherOk = false;
+}
+check('限流器按来源隔离，不同工作区互不影响', otherOk);
+
+// 展示模式 stub 不触发默认 Key 限流
+const strictLimiter = createRateLimiter(1, 60_000);
+const stubUnlimited = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: 'env-key', models: {}, requestTimeoutMs: 5000 },
+  {},
+  { chat: new Map([['copilot', () => 'ok']]), embed: new Map() },
+  { rateLimitKey: 'ip1:stub', defaultKeyLimiter: strictLimiter },
+);
+await stubUnlimited.chat({ stage: 'copilot', messages: [{ role: 'user', content: '1' }] });
+await stubUnlimited.chat({ stage: 'copilot', messages: [{ role: 'user', content: '2' }] });
+check('展示模式 stub 调用不受默认 Key 限流影响', true);
+
+// Web Fetch 适配器端到端校验（JSON 路由 + SSE 流式）
+const webDispatcher = createDispatcher({
+  knowledge: {
+    baguFacets: async () => ({ jobRoles: [], categories: [], embeddingReady: 0, total: 241 }),
+  },
+  interviews: {
+    hasActiveStrictSession: async () => false,
+  },
+  personas: {
+    get: async () => null,
+  },
+  llm: {
+    create: () => streamRouter,
+    envDefaults: () => ({ mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 }),
+  },
+  isoNow: () => '2026-11-22T00:00:00.000Z',
+} as unknown as Services);
+const webHandler = createWebHandler(webDispatcher);
+const healthRes = await webHandler(new Request('https://site.local/api/v1/health'));
+const healthJson = (await healthRes.json()) as { ok?: boolean; baguChunks?: number };
+check('Web Fetch 适配器正确分发 JSON 路由', healthRes.status === 200 && healthJson.ok === true && healthJson.baguChunks === 241, healthJson);
+
+const sseRes = await webHandler(
+  new Request('https://site.local/api/v1/copilot/chat', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-client-id': 'cid-web-test' },
+    body: JSON.stringify({ message: 'RAG 怎么优化？' }),
+  }),
+);
+const sseText = await sseRes.text();
+check(
+  'Web Fetch 适配器正确输出 SSE ReadableStream',
+  sseRes.status === 200 &&
+    (sseRes.headers.get('content-type') ?? '').includes('text/event-stream') &&
+    sseText.includes('data: ') &&
+    sseText.includes('[DONE]'),
+  sseText.slice(0, 120),
 );
 
 console.log(failures === 0 ? '[unit] 全部通过' : `[unit] ${failures} 项未通过`);

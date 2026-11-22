@@ -1,5 +1,7 @@
 export type NavTab = 'resume' | 'knowledge' | 'interview' | 'evaluation' | 'mistakes';
 
+export type AppRunMode = 'usage' | 'demo';
+
 export type CareerStage = '日常实习' | '暑期实习' | '校招正式批';
 
 export interface UserPersona {
@@ -126,6 +128,8 @@ export interface VersionAnalysisSnapshot {
   analyzedAt: string;
   suggestions: DiffSuggestion[];
   analysisNote?: string;
+  engine?: 'api' | 'demo';
+  globalSummary?: string[];
 }
 
 export interface ResumeDocument {
@@ -287,6 +291,7 @@ export interface InterviewSession {
   followupLimit: number;
   status: SessionStatus;
   overallScore?: number;
+  backedByServer?: boolean;
   createdAt: string;
 }
 

@@ -22,9 +22,56 @@ export interface ParsedFile {
 
 const SCANNED_PAGE_CHAR_THRESHOLD = 24;
 const MAX_RENDER_PAGES = 5;
+const MAX_IMAGE_EDGE_PX = 1600;
 const RENDER_SCALE = 1.6;
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|bmp|gif)$/i;
+
+interface TextItemLike {
+  str: string;
+  transform: number[];
+  width?: number;
+  height: number;
+}
+
+/** 双栏排版检测：同一行内频繁出现跨页面中线的大水平间隙时，纯文本层抽取会串行错位，应自动切视觉通道 */
+function detectMultiColumn(items: TextItemLike[], pageWidth: number): boolean {
+  if (!pageWidth || items.length < 10) return false;
+  const rows: Array<{ y: number; spans: Array<{ x1: number; x2: number }> }> = [];
+  for (const item of items) {
+    if (!item.str.trim()) continue;
+    const y = Math.round(item.transform[5]);
+    const x1 = item.transform[4];
+    const x2 = x1 + Math.max(item.width ?? item.str.length * 6, 4);
+    let row = rows.find((r) => Math.abs(r.y - y) <= 3);
+    if (!row) {
+      row = { y, spans: [] };
+      rows.push(row);
+    }
+    row.spans.push({ x1, x2 });
+  }
+  if (rows.length < 6) return false;
+
+  const mid = pageWidth * 0.5;
+  const gapThreshold = pageWidth * 0.14;
+  let multiColRows = 0;
+  for (const row of rows) {
+    if (row.spans.length < 2) continue;
+    row.spans.sort((a, b) => a.x1 - b.x1);
+    let hasColumnGap = false;
+    for (let i = 1; i < row.spans.length; i += 1) {
+      const prev = row.spans[i - 1];
+      const curr = row.spans[i];
+      const gap = curr.x1 - prev.x2;
+      if (gap >= gapThreshold && prev.x2 < mid * 1.15 && curr.x1 > mid * 0.85) {
+        hasColumnGap = true;
+        break;
+      }
+    }
+    if (hasColumnGap) multiColRows += 1;
+  }
+  return multiColRows >= 4 && multiColRows / rows.length >= 0.35;
+}
 
 function extOf(name: string): string {
   const m = name.toLowerCase().match(/\.([a-z0-9]+)$/);
@@ -82,14 +129,17 @@ async function renderPageToDataUrl(page: {
     promise: Promise<unknown>;
   };
 }): Promise<string> {
-  const viewport = page.getViewport({ scale: RENDER_SCALE });
+  const baseVp = page.getViewport({ scale: RENDER_SCALE });
+  const maxEdge = Math.max(baseVp.width, baseVp.height);
+  const scale = maxEdge > MAX_IMAGE_EDGE_PX ? RENDER_SCALE * (MAX_IMAGE_EDGE_PX / maxEdge) : RENDER_SCALE;
+  const viewport = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   canvas.width = Math.floor(viewport.width);
   canvas.height = Math.floor(viewport.height);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('无法创建画布上下文');
   await page.render({ canvasContext: ctx, viewport }).promise;
-  return canvas.toDataURL('image/jpeg', 0.72);
+  return canvas.toDataURL('image/jpeg', 0.78);
 }
 
 async function parsePdf(file: File): Promise<ParsedFile> {
@@ -100,36 +150,44 @@ async function parsePdf(file: File): Promise<ParsedFile> {
   const buffer = await file.arrayBuffer();
   const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise;
   const warnings: string[] = [];
-  const pages: Array<{ md: string; hasText: boolean }> = [];
+  const pages: Array<{ md: string; hasText: boolean; multiCol: boolean }> = [];
   const scannedPages: ScannedPageImage[] = [];
 
   for (let no = 1; no <= doc.numPages; no += 1) {
     const page = await doc.getPage(no);
+    const vp = page.getViewport({ scale: 1 });
     const textContent = await page.getTextContent();
+    const rawItems = textContent.items as TextItemLike[];
     const lines = itemsToLines(textContent as never);
     const md = linesToMarkdown(lines);
     const hasText = md.replace(/\s/g, '').length >= SCANNED_PAGE_CHAR_THRESHOLD;
-    pages.push({ md, hasText });
-    if (!hasText && scannedPages.length < MAX_RENDER_PAGES) {
+    const multiCol = hasText && detectMultiColumn(rawItems, vp.width);
+    pages.push({ md, hasText, multiCol });
+    if ((!hasText || multiCol) && scannedPages.length < MAX_RENDER_PAGES) {
       scannedPages.push({ page: no, dataUrl: await renderPageToDataUrl(page as never) });
     }
   }
   await doc.cleanup();
 
-  const textPages = pages.filter((p) => p.hasText).length;
-  const skippedScan = pages.length - textPages - scannedPages.length;
+  const textPages = pages.filter((p) => p.hasText && !p.multiCol).length;
+  const multiColPages = pages.filter((p) => p.multiCol).length;
+  const visionNeeded = pages.length - textPages;
+  const skippedScan = visionNeeded - scannedPages.length;
   if (skippedScan > 0) {
-    warnings.push(`另有 ${skippedScan} 个无文本层页面未渲染（单次最多导出 ${MAX_RENDER_PAGES} 页）`);
+    warnings.push(`另有 ${skippedScan} 页未渲染（单次视觉通道最多导出 ${MAX_RENDER_PAGES} 页）`);
   }
-  if (textPages === 0) {
-    warnings.push('整份 PDF 没有文本层，判定为扫描件：需要视觉模型转写后才能入库');
-  } else if (scannedPages.length) {
-    warnings.push(`${pages.length - textPages} 页无文本层，已渲染为页面图交给视觉通道`);
+  if (multiColPages > 0) {
+    warnings.push(`检测到 ${multiColPages} 页为双栏排版，已自动切换视觉通道以防文字串行`);
+  }
+  if (pages.filter((p) => p.hasText).length === 0) {
+    warnings.push('整份 PDF 没有文本层，判定为扫描件：建议使用视觉模型转写后再确认');
+  } else if (scannedPages.length > 0 && multiColPages === 0) {
+    warnings.push(`${visionNeeded} 页无文本层，已渲染为页面图交给视觉通道`);
   }
 
   return {
     markdown: pages.map((p) => p.md).filter(Boolean).join('\n\n'),
-    channel: textPages === pages.length ? 'native' : 'vision_api',
+    channel: visionNeeded === 0 ? 'native' : 'vision_api',
     pageCount: pages.length,
     textPages,
     scannedPages,
@@ -155,20 +213,47 @@ async function parseDocx(file: File): Promise<ParsedFile> {
   };
 }
 
+async function compressImageDataUrl(rawUrl: string): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxEdge = Math.max(img.naturalWidth, img.naturalHeight);
+      if (maxEdge <= MAX_IMAGE_EDGE_PX) {
+        resolve(rawUrl);
+        return;
+      }
+      const ratio = MAX_IMAGE_EDGE_PX / maxEdge;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(img.naturalWidth * ratio);
+      canvas.height = Math.floor(img.naturalHeight * ratio);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(rawUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', 0.8));
+    };
+    img.onerror = () => resolve(rawUrl);
+    img.src = rawUrl;
+  });
+}
+
 async function parseImage(file: File): Promise<ParsedFile> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
     reader.onerror = () => reject(new Error('图片读取失败'));
     reader.readAsDataURL(file);
   });
+  const dataUrl = await compressImageDataUrl(rawUrl);
   return {
     markdown: '',
     channel: 'vision_api',
     pageCount: 1,
     textPages: 0,
     scannedPages: [{ page: 1, dataUrl }],
-    warnings: ['图片没有文本层，需要视觉模型转写后才能入库'],
+    warnings: ['图片没有文本层，点击「视觉模型转写」或手动粘贴正文后再确认'],
   };
 }
 

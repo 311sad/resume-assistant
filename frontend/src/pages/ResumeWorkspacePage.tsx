@@ -6,6 +6,7 @@ import {
   Check,
   ChevronRight,
   Code2,
+  Download,
   Eye,
   FilePlus2,
   FileText,
@@ -629,6 +630,29 @@ export function ResumeWorkspacePage({
           <button type="button" className="btn btn-compact btn-ghost" onClick={onOpenImportVersion} title="导入为当前简历的新版本">
             <FileUp size={13} aria-hidden="true" />
             <span>新版本</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-compact btn-ghost"
+            title="导出 Markdown（含 AI 辅助生成标识）"
+            onClick={() => {
+              if (!activeVersion) return;
+              const notice =
+                '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 OfferSpec AI 辅助优化，请核对事实与真实数据后使用。\n';
+              const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
+                type: 'text/markdown;charset=utf-8',
+              });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+          >
+            <Download size={13} aria-hidden="true" />
+            <span>导出</span>
           </button>
         </div>
       );

@@ -215,6 +215,21 @@ export interface ResumePort {
     version: Omit<ResumeVersionRow, 'created_at' | 'version_no'>;
   }): Promise<{ resume: ResumeRow; version: ResumeVersionRow }>;
   appendVersion(input: Omit<ResumeVersionRow, 'created_at' | 'version_no'>): Promise<ResumeVersionRow>;
+  rename(clientId: string, resumeId: string, title: string): Promise<ResumeRow | null>;
+  softDelete(clientId: string, resumeId: string): Promise<boolean>;
+  updateVersion(
+    clientId: string,
+    resumeId: string,
+    versionId: string,
+    patch: {
+      sections_json?: ResumeModules;
+      content_md?: string;
+      last_analysis_report_json?: unknown | null;
+      analysis_mode?: string | null;
+      target_jd_text?: string | null;
+      used_exemplar_rag?: boolean;
+    },
+  ): Promise<ResumeVersionRow | null>;
 }
 
 export interface InterviewPort {
@@ -240,6 +255,7 @@ export interface InterviewPort {
     sessionId: string,
     patch: Partial<Pick<InterviewSessionRow, 'status' | 'overall_score' | 'eval_summary_json'>>,
   ): Promise<InterviewSessionRow | null>;
+  softDeleteSession(clientId: string, sessionId: string): Promise<boolean>;
 }
 
 export interface MistakePort {
@@ -250,7 +266,7 @@ export interface MistakePort {
 }
 
 export interface LlmPort {
-  create(config: LlmConfigMap): LlmRouter;
+  create(config: LlmConfigMap, rateLimitKey?: string): LlmRouter;
   envDefaults(): LlmEnvDefaults;
 }
 

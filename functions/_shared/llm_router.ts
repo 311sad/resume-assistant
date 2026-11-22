@@ -34,6 +34,11 @@ export interface StageSlot {
   apiKey?: string;
   temperature?: number;
   enabledOverride?: boolean;
+  params?: {
+    maxTokens?: string | number;
+    tokenParam?: 'max_completion_tokens' | 'max_tokens';
+    visionDetail?: 'auto' | 'high' | 'low';
+  };
 }
 
 export type LlmConfigMap = Partial<Record<LlmStage, StageSlot>>;
@@ -46,6 +51,8 @@ export interface LlmEnvDefaults {
   /** 按槽位的环境变量覆盖，缺省回落到 LLM_MODEL_DEFAULT / baseUrl / apiKey */
   models: Partial<Record<LlmStage, string>>;
   requestTimeoutMs: number;
+  /** 服务端默认环境变量 Key 的每分钟限流次数（用户自带 Key 不受限） */
+  defaultKeyRpm?: number;
 }
 
 export interface ResolvedStage {
@@ -59,9 +66,13 @@ export interface ResolvedStage {
   overridden: boolean;
 }
 
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'high' | 'low' } };
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | ChatContentPart[];
 }
 
 export interface ChatRequest {
@@ -138,12 +149,43 @@ export interface LlmRouter {
   mode: 'stub' | 'real';
   resolve(stage: LlmStage): ResolvedStage;
   chat(req: ChatRequest): Promise<ChatResponse>;
+  /** 真 SSE 流式对话：使用模式直连上游 stream=true 实时吐字，展示模式按短片模拟 */
+  chatStream(req: ChatRequest): AsyncIterable<string>;
   embed(req: EmbedRequest): Promise<EmbedResponse>;
   /** 供 /models/status 回报每个槽位的生效配置与 Key 来源 */
   status(): ResolvedStage[];
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_KEY_RPM = 20;
+
+export interface RateLimiter {
+  /** 检查并记录一次调用；超限时抛出 429 RATE_LIMITED */
+  consume(key: string): void;
+}
+
+/** 轻量滑动窗口限流器：仅用于保护服务端默认环境变量 Key，用户自带 Key 不受限 */
+export function createRateLimiter(rpm = DEFAULT_KEY_RPM, windowMs = 60_000): RateLimiter {
+  const limit = Number.isFinite(rpm) && rpm > 0 ? Math.floor(rpm) : DEFAULT_KEY_RPM;
+  const buckets = new Map<string, number[]>();
+  return {
+    consume(key: string) {
+      const now = Date.now();
+      const cutoff = now - windowMs;
+      const list = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+      if (list.length >= limit) {
+        buckets.set(key, list);
+        throw new LlmError(
+          'RATE_LIMITED',
+          `服务端默认 API 额度已触发保护限流（${limit} 次/分钟），请稍后再试或在「模型配置」中填入自定义 API Key`,
+          { status: 429, retryable: true },
+        );
+      }
+      list.push(now);
+      buckets.set(key, list);
+    },
+  };
+}
 
 export function readEnvDefaults(read: (key: string) => string | undefined): LlmEnvDefaults {
   const mode = read('LLM_MODE') === 'real' ? 'real' : 'stub';
@@ -154,20 +196,33 @@ export function readEnvDefaults(read: (key: string) => string | undefined): LlmE
     if (value) models[stage] = value;
   }
   const timeout = Number(read('LLM_TIMEOUT_MS') ?? DEFAULT_TIMEOUT_MS);
+  const rpm = Number(read('DEFAULT_KEY_RPM') ?? DEFAULT_KEY_RPM);
   return {
     mode,
     baseUrl: read('LLM_BASE_URL') ?? '',
     apiKey: read('LLM_API_KEY') ?? '',
     models,
     requestTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS,
+    defaultKeyRpm: Number.isFinite(rpm) && rpm > 0 ? Math.floor(rpm) : DEFAULT_KEY_RPM,
   };
+}
+
+export interface LlmRouterOptions {
+  rateLimitKey?: string;
+  defaultKeyLimiter?: RateLimiter;
 }
 
 export function createLlmRouter(
   env: LlmEnvDefaults,
   clientConfig: LlmConfigMap = {},
   stubs: StubRegistry = { chat: new Map(), embed: new Map() },
+  options: LlmRouterOptions = {},
 ): LlmRouter {
+  const guardDefaultKeyRate = (resolved: ResolvedStage) => {
+    if (resolved.keySource === 'env' && options.defaultKeyLimiter) {
+      options.defaultKeyLimiter.consume(options.rateLimitKey || 'default');
+    }
+  };
   const resolve = (stage: LlmStage): ResolvedStage => {
     const slot = clientConfig[stage];
     const global = clientConfig.default ?? {};
@@ -236,8 +291,11 @@ export function createLlmRouter(
     async chat(req) {
       const resolved = resolve(req.stage);
       const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
+      // 使用模式优先：客户端为该阶段提供了完整 API 配置时，即使服务端默认 LLM_MODE=stub 也发起真实调用
+      const hasRequestConfig =
+        resolved.keySource === 'request' && Boolean(resolved.baseUrl && resolved.model);
 
-      if (env.mode === 'stub') {
+      if (env.mode === 'stub' && !hasRequestConfig) {
         const gen = stubs.chat.get(req.stage) ?? stubs.chat.get('default');
         if (!gen) {
           throw new LlmError('LLM_CONFIG_INVALID', `槽位 ${req.stage} 未注册确定性 stub 生成器`, { status: 500 });
@@ -259,12 +317,19 @@ export function createLlmRouter(
           { status: 400 },
         );
       }
+      guardDefaultKeyRate(resolved);
+      const slot = req.stage === 'default' || clientConfig[req.stage]?.enabledOverride
+        ? clientConfig[req.stage]
+        : clientConfig.default;
+      const tokenParam = slot?.params?.tokenParam === 'max_completion_tokens' ? 'max_completion_tokens' : 'max_tokens';
+      const configuredMaxTokens = Number(slot?.params?.maxTokens ?? 0);
+      const maxTokens = req.maxTokens ?? (Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0 ? configuredMaxTokens : undefined);
       const payload: Record<string, unknown> = {
         model: resolved.model,
         messages: req.messages,
         temperature: req.temperature ?? resolved.temperature,
       };
-      if (req.maxTokens) payload.max_tokens = req.maxTokens;
+      if (maxTokens) payload[tokenParam] = maxTokens;
       if (req.jsonMode) payload.response_format = { type: 'json_object' };
       const json = (await post(`${trimSlash(resolved.baseUrl)}/chat/completions`, key, payload, timeoutMs)) as {
         choices?: { message?: { content?: string } }[];
@@ -284,12 +349,125 @@ export function createLlmRouter(
         },
       };
     },
+    async *chatStream(req) {
+      const resolved = resolve(req.stage);
+      const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
+      const hasRequestConfig =
+        resolved.keySource === 'request' && Boolean(resolved.baseUrl && resolved.model);
+
+      if (env.mode === 'stub' && !hasRequestConfig) {
+        const gen = stubs.chat.get(req.stage) ?? stubs.chat.get('default');
+        if (!gen) {
+          throw new LlmError('LLM_CONFIG_INVALID', `槽位 ${req.stage} 未注册确定性 stub 生成器`, { status: 500 });
+        }
+        const text = gen(req, resolved);
+        for (let i = 0; i < text.length; i += 18) {
+          yield text.slice(i, i + 18);
+        }
+        return;
+      }
+
+      const key = clientKeyFor(req.stage, clientConfig, env, resolved);
+      if (!resolved.baseUrl || !resolved.model || !key) {
+        throw new LlmError(
+          'LLM_CONFIG_INVALID',
+          `槽位 ${req.stage} 缺少 baseUrl / model / API Key，无法发起流式模型调用`,
+          { status: 400 },
+        );
+      }
+      guardDefaultKeyRate(resolved);
+
+      const slot =
+        req.stage === 'default' || clientConfig[req.stage]?.enabledOverride
+          ? clientConfig[req.stage]
+          : clientConfig.default;
+      const tokenParam = slot?.params?.tokenParam === 'max_completion_tokens' ? 'max_completion_tokens' : 'max_tokens';
+      const configuredMaxTokens = Number(slot?.params?.maxTokens ?? 0);
+      const maxTokens =
+        req.maxTokens ?? (Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0 ? configuredMaxTokens : undefined);
+      const payload: Record<string, unknown> = {
+        model: resolved.model,
+        messages: req.messages,
+        temperature: req.temperature ?? resolved.temperature,
+        stream: true,
+      };
+      if (maxTokens) payload[tokenParam] = maxTokens;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000));
+      try {
+        const res = await fetch(`${trimSlash(resolved.baseUrl)}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        if (res.status === 429) throw new LlmError('RATE_LIMITED', '上游模型限流', { status: 429, retryable: true });
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          throw new LlmError('LLM_UPSTREAM_ERROR', `上游模型返回 ${res.status}：${detail}`, {
+            status: 502,
+            retryable: res.status >= 500,
+          });
+        }
+        const ct = res.headers.get('content-type') ?? '';
+        if (!res.body || !ct.includes('text/event-stream')) {
+          const json = (await res.json().catch(() => ({}))) as {
+            choices?: { message?: { content?: string } }[];
+          };
+          const full = json.choices?.[0]?.message?.content ?? '';
+          if (full) yield full;
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (!data || data === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(data) as {
+                choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+              };
+              const delta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? '';
+              if (delta) yield delta;
+            } catch {
+              // 忽略非 JSON 心跳帧
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof LlmError) throw err;
+        if ((err as Error)?.name === 'AbortError') {
+          throw new LlmError('LLM_TIMEOUT', `流式模型调用超时`, { status: 504 });
+        }
+        throw new LlmError('LLM_UPSTREAM_ERROR', `流式模型调用失败：${(err as Error)?.message ?? String(err)}`, {
+          status: 502,
+          retryable: true,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     async embed(req) {
       const stage: LlmStage = 'embedding';
       const resolved = resolve(stage);
       const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
+      const hasRequestConfig =
+        resolved.keySource === 'request' && Boolean(resolved.baseUrl && resolved.model);
 
-      if (env.mode === 'stub') {
+      if (env.mode === 'stub' && !hasRequestConfig) {
         const gen = stubs.embed.get(stage);
         if (!gen) {
           // 未注册向量 stub 时按「Embedding 未配置」处理，检索层据此降级为纯 BM25
@@ -303,6 +481,7 @@ export function createLlmRouter(
       if (!resolved.baseUrl || !resolved.model || !key) {
         return { vectors: null, dim: null, engine: 'openai_compatible', model: resolved.model || '' };
       }
+      guardDefaultKeyRate(resolved);
       const json = (await post(`${trimSlash(resolved.baseUrl)}/embeddings`, key, {
         model: resolved.model,
         input: req.inputs,

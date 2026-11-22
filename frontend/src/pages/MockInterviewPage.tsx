@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BookOpenCheck, CheckCircle2, Lock, Play, Send, SkipForward } from 'lucide-react';
+import { api, newOpId } from '../api/client';
 import { collectOriginalQuestions } from '../domain/experienceCollection';
 import {
   DEFAULT_FOLLOWUP_LIMIT,
@@ -24,6 +25,7 @@ import {
   InterviewSession,
   InterviewSkill,
   InterviewSourceMode,
+  ModelConfigMap,
   PracticeFlag,
   ResumeVersion,
   SessionStatus,
@@ -55,6 +57,11 @@ interface MockInterviewPageProps {
   onFinishInterview: (record: InterviewRecord) => void;
   launchPreset?: InterviewLaunchPreset | null;
   onOpenKnowledge?: () => void;
+  backendLive: boolean;
+  useInterviewerApi: boolean;
+  useEvaluatorApi: boolean;
+  modelConfig: ModelConfigMap;
+  ensureResumeVersionOnServer: (versionId: string) => Promise<string>;
 }
 
 const STATUS_LABEL: Record<SessionStatus, string> = {
@@ -88,6 +95,11 @@ export function MockInterviewPage({
   onFinishInterview,
   launchPreset,
   onOpenKnowledge,
+  backendLive,
+  useInterviewerApi,
+  useEvaluatorApi,
+  modelConfig,
+  ensureResumeVersionOnServer,
 }: MockInterviewPageProps) {
   const distilledSkills = useMemo(() => skills.filter((s) => s.skillGenerated), [skills]);
   const collectionsWithQuestions = useMemo(
@@ -112,6 +124,20 @@ export function MockInterviewPage({
   const [answerDraft, setAnswerDraft] = useState('');
   const [showAnalysis, setShowAnalysis] = useState(false);
   const [notice, setNotice] = useState('');
+  const [busyAction, setBusyAction] = useState<'' | 'starting' | 'answering' | 'skipping' | 'evaluating'>('');
+  const [analysisMap, setAnalysisMap] = useState<
+    Record<string, { title: string; contentMd: string; sourceDoc: string | null }>
+  >({});
+
+  const questionsRef = useRef(questions);
+  questionsRef.current = questions;
+
+  const replaceQuestionInList = (updatedQ: InterviewQuestionItem) => {
+    const next = questionsRef.current.map((item) => (item.id === updatedQ.id ? updatedQ : item));
+    questionsRef.current = next;
+    onUpdateQuestions(next);
+    return next;
+  };
 
   useEffect(() => {
     if (!launchPreset) return;
@@ -120,6 +146,12 @@ export function MockInterviewPage({
     if (launchPreset.collectionId) setSelectedCollectionId(launchPreset.collectionId);
     onSetRunning(false);
   }, [launchPreset?.nonce]);
+
+  useEffect(() => {
+    if (session?.id) {
+      setCurrentIdx(currentQuestionIndex(questionsRef.current));
+    }
+  }, [session?.id]);
 
   const version = versions.find((v) => v.id === selectedVersionId) ?? versions[versions.length - 1];
   const activeCollectionEntry =
@@ -133,7 +165,20 @@ export function MockInterviewPage({
 
   const activeQuestions = session ? questions : [];
   const currentQ = activeQuestions[currentIdx];
-  const boundBagu = baguChunks.find((b) => b.id === currentQ?.boundBaguChunkId);
+  const fetchedAnalysis = currentQ ? analysisMap[currentQ.id] : undefined;
+  const boundBagu =
+    (fetchedAnalysis
+      ? {
+          id: currentQ?.boundBaguChunkId ?? '',
+          jobRole,
+          category: '',
+          title: fetchedAnalysis.title,
+          contentMd: fetchedAnalysis.contentMd,
+          sourceDoc: fetchedAnalysis.sourceDoc ?? '',
+          storageKey: null,
+          embeddingReady: false,
+        }
+      : undefined) ?? baguChunks.find((b) => b.id === currentQ?.boundBaguChunkId);
   const summary = useMemo(() => sessionSummary(activeQuestions), [activeQuestions]);
 
   const engineInput = version
@@ -160,8 +205,127 @@ export function MockInterviewPage({
     return result.questions;
   };
 
+  /** 服务端模式：后台按并发度 3 预备剩余题位，避免切题等待 */
+  const prepareRemainingOnServer = async (
+    sid: string,
+    slots: InterviewQuestionItem[],
+    sessMode: InterviewMode,
+  ) => {
+    const pending = slots.filter((q) => !q.prepared);
+    if (pending.length === 0) return;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const idx = cursor;
+        cursor += 1;
+        const target = pending[idx];
+        try {
+          const res = await api.interviews.prepare(
+            sid,
+            target.id,
+            newOpId(`prep-${target.seqIndex}`),
+            modelConfig,
+            sessMode,
+          );
+          replaceQuestionInList(res.question);
+        } catch {
+          // 单个后台预备失败不打断当前作答，切到该题时会按需补调
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, pending.length) }, () => worker()));
+  };
+
   const handleStart = () => {
-    if (!version) return;
+    if (!version || busyAction) return;
+
+    // 使用模式：后端在线且具备面试官 API 凭据 → 走服务端规划 + 逐题 prepare + DB 级考场状态机
+    if (backendLive && useInterviewerApi) {
+      if (sourceMode === 'original_questions' && (!activeCollectionEntry || activeCollectionEntry.questions.length === 0)) {
+        return;
+      }
+      setBusyAction('starting');
+      setNotice('');
+      setAnalysisMap({});
+      void (async () => {
+        try {
+          const serverVersionId = await ensureResumeVersionOnServer(version.id);
+          const effectiveRole =
+            sourceMode === 'original_questions' ? activeCollectionEntry?.col.jobRole || jobRole : jobRole;
+          const origList =
+            sourceMode === 'original_questions'
+              ? (activeCollectionEntry?.questions ?? []).map((item) => item.question)
+              : undefined;
+          const created = await api.interviews.create(
+            {
+              resumeVersionId: serverVersionId,
+              jdId: targetJd && targetJd.id !== 'jd:adhoc' ? targetJd.id : null,
+              targetJdText: targetJd?.contentMd ?? '',
+              skillIds: sourceMode === 'skill_project' ? activeSkills.map((s) => s.id) : [],
+              sourceMode,
+              originalQuestions: origList,
+              collectionName:
+                sourceMode === 'original_questions'
+                  ? activeCollectionEntry?.col.name
+                  : activeSkills.map((s) => s.name).join('、') || undefined,
+              mode,
+              analysisMode: targetJd ? 'jd_targeted' : 'general',
+              jobRole: effectiveRole,
+              questionCount:
+                sourceMode === 'original_questions'
+                  ? Math.min(questionCount, origList?.length ?? 1)
+                  : questionCount,
+              followupLimit,
+            },
+            newOpId('iv-create'),
+          );
+
+          const serverSession: InterviewSession = {
+            ...created.session,
+            sourceMode,
+            collectionId: sourceMode === 'original_questions' ? activeCollectionEntry?.col.id ?? null : null,
+            collectionName:
+              sourceMode === 'original_questions'
+                ? activeCollectionEntry?.col.name
+                : activeSkills.map((s) => s.name).join('、') || undefined,
+            backedByServer: true,
+          };
+
+          let initialQuestions = created.questions;
+          // 非原题模式下，首题先 prepare 完成后再进入考场，其余题位后台并发预备
+          if (initialQuestions[0] && !initialQuestions[0].prepared) {
+            const firstPrep = await api.interviews.prepare(
+              serverSession.id,
+              initialQuestions[0].id,
+              newOpId('prep-1'),
+              modelConfig,
+              mode,
+            );
+            initialQuestions = initialQuestions.map((q) =>
+              q.id === firstPrep.question.id ? firstPrep.question : q,
+            );
+          }
+
+          questionsRef.current = initialQuestions;
+          onStartSession(serverSession);
+          onUpdateQuestions(initialQuestions);
+          setCurrentIdx(0);
+          setAnswerDraft('');
+          setShowAnalysis(false);
+          onSessionStatus('in_progress');
+          onSetRunning(true);
+          setBusyAction('');
+
+          void prepareRemainingOnServer(serverSession.id, initialQuestions, mode);
+        } catch (err) {
+          setBusyAction('');
+          setNotice(`使用模式开局失败：${err instanceof Error ? err.message : '请检查模型 API 与后端状态'}`);
+        }
+      })();
+      return;
+    }
+
+    // 展示模式：无 API 或后端离线时运行本地模拟引擎
     const sessionId = `sess-${Date.now().toString(36)}`;
     const nowLabel = new Date().toLocaleString('zh-CN', { hour12: false });
 
@@ -191,10 +355,11 @@ export function MockInterviewPage({
         questionCount: slots.length,
         followupLimit,
         status: 'in_progress',
+        backedByServer: false,
         createdAt: nowLabel,
       };
       onStartSession(nextSession);
-      setNotice('');
+      setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
       onUpdateQuestions(slots);
       setCurrentIdx(0);
       setAnswerDraft('');
@@ -229,10 +394,11 @@ export function MockInterviewPage({
       questionCount,
       followupLimit,
       status: 'in_progress',
+      backedByServer: false,
       createdAt: nowLabel,
     };
     onStartSession(nextSession);
-    setNotice('');
+    setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
     onUpdateQuestions(prepare(slots, slots[0].id));
     setCurrentIdx(0);
     setAnswerDraft('');
@@ -251,12 +417,61 @@ export function MockInterviewPage({
     setCurrentIdx(nextIdx);
     setAnswerDraft('');
     setShowAnalysis(false);
-    onUpdateQuestions(prepare(list, list[nextIdx].id));
+    const nextQ = list[nextIdx];
+    if (session?.backedByServer && backendLive) {
+      if (!nextQ.prepared) {
+        setBusyAction('starting');
+        void api.interviews
+          .prepare(session.id, nextQ.id, newOpId(`prep-${nextQ.seqIndex}`), modelConfig, mode)
+          .then((res) => {
+            replaceQuestionInList(res.question);
+          })
+          .catch((err) => {
+            pushNotice(`下一题生成失败：${err instanceof Error ? err.message : '请重试'}`);
+          })
+          .finally(() => setBusyAction(''));
+      }
+      return;
+    }
+    onUpdateQuestions(prepare(list, nextQ.id));
   };
 
   const handleSubmitAnswer = () => {
     const text = answerDraft.trim();
-    if (!text || !currentQ || session?.status === 'completed' || session?.status === 'evaluated') return;
+    if (!text || !currentQ || !session || busyAction || session.status === 'completed' || session.status === 'evaluated') {
+      return;
+    }
+
+    if (session.backedByServer && backendLive) {
+      setBusyAction('answering');
+      setNotice('');
+      const opId = newOpId(`ans-${currentQ.seqIndex}-${currentQ.qaThread.length}`);
+      void (async () => {
+        try {
+          const res = await api.interviews.answer(session.id, currentQ.id, text, opId, modelConfig, mode);
+          const nextList = replaceQuestionInList(res.question);
+          setAnswerDraft('');
+          setBusyAction('');
+          if (res.action === 'FOLLOW_UP') {
+            return;
+          }
+          if (res.fuseHit) {
+            pushNotice(`已达 ${session.followupLimit} 轮追问上限（服务端硬熔断），自动推进`);
+          }
+          if (res.action === 'COMPLETED') {
+            onSessionStatus('completed');
+            pushNotice('全部题目已完成，请点击右上角「交卷并逐题批改」');
+            return;
+          }
+          gotoNext(nextList, currentIdx);
+        } catch (err) {
+          setBusyAction('');
+          setNotice(`提交作答失败：${err instanceof Error ? err.message : '请重试'}`);
+        }
+      })();
+      return;
+    }
+
     const outcome = submitAnswer(questions, currentQ.id, text, mode, baguChunks);
     onUpdateQuestions(outcome.questions);
     setAnswerDraft('');
@@ -271,25 +486,147 @@ export function MockInterviewPage({
   };
 
   const handleSkip = () => {
-    if (mode !== 'strict' && currentQ) {
-      const next = skipQuestion(questions, currentQ.id, mode);
-      onUpdateQuestions(next);
-      setNotice('练习模式已跳过本题，本题按未作答计入批改');
-      gotoNext(next, currentIdx);
+    if (mode === 'strict' || !currentQ || !session || busyAction) return;
+    if (session.backedByServer && backendLive) {
+      setBusyAction('skipping');
+      void (async () => {
+        try {
+          const res = await api.interviews.skip(session.id, currentQ.id, newOpId(`skip-${currentQ.seqIndex}`), mode);
+          const nextList = replaceQuestionInList(res.question);
+          setBusyAction('');
+          setNotice('练习模式已跳过本题，本题按未作答计入批改');
+          if (res.action === 'COMPLETED') {
+            onSessionStatus('completed');
+            pushNotice('全部题目已完成，请点击右上角「交卷并逐题批改」');
+            return;
+          }
+          gotoNext(nextList, currentIdx);
+        } catch (err) {
+          setBusyAction('');
+          setNotice(`跳过失败：${err instanceof Error ? err.message : '请求异常'}`);
+        }
+      })();
+      return;
     }
+    const next = skipQuestion(questions, currentQ.id, mode);
+    onUpdateQuestions(next);
+    setNotice('练习模式已跳过本题，本题按未作答计入批改');
+    gotoNext(next, currentIdx);
   };
 
   const handleToggleAnalysis = () => {
-    if (mode === 'strict' || !currentQ) return;
+    if (mode === 'strict' || !currentQ || !session) return;
     const nextShow = !showAnalysis;
     setShowAnalysis(nextShow);
-    if (nextShow && !currentQ.viewedAnalysisInPractice) {
+    if (!nextShow) return;
+
+    if (session.backedByServer && backendLive) {
+      void api.interviews
+        .viewAnalysis(session.id, currentQ.id, mode)
+        .then((res) => {
+          if (res.baguChunk) {
+            setAnalysisMap((prev) => ({
+              ...prev,
+              [currentQ.id]: {
+                title: res.baguChunk!.title,
+                contentMd: res.baguChunk!.contentMd,
+                sourceDoc: res.baguChunk!.sourceDoc,
+              },
+            }));
+          }
+          const updated: InterviewQuestionItem = {
+            ...currentQ,
+            viewedAnalysisInPractice: true,
+            practiceFlags: res.practiceFlags,
+          };
+          replaceQuestionInList(updated);
+        })
+        .catch((err) => {
+          setShowAnalysis(false);
+          setNotice(err instanceof Error ? err.message : '无法查看解析');
+        });
+      return;
+    }
+
+    if (!currentQ.viewedAnalysisInPractice) {
       onUpdateQuestions(markViewedAnalysis(questions, currentQ.id, mode));
     }
   };
 
   const handleHandIn = () => {
-    if (!session) return;
+    if (!session || busyAction) return;
+
+    if (session.backedByServer && backendLive && useEvaluatorApi) {
+      setBusyAction('evaluating');
+      onSessionStatus('evaluating');
+      setNotice(`使用模式 · 正在并发逐题批改（0 / ${questionsRef.current.length}）…`);
+      void (async () => {
+        try {
+          const allQs = [...questionsRef.current];
+          let doneCount = 0;
+          const runBatch = async (targets: InterviewQuestionItem[]) => {
+            let cursor = 0;
+            const worker = async () => {
+              while (cursor < targets.length) {
+                const idx = cursor;
+                cursor += 1;
+                const q = targets[idx];
+                const evalRes = await api.evaluations.evaluateQuestion(
+                  session.id,
+                  q.id,
+                  newOpId(`eval-${q.seqIndex}`),
+                  modelConfig,
+                );
+                doneCount += 1;
+                setNotice(`使用模式 · 正在并发逐题批改（${doneCount} / ${allQs.length}）…`);
+                const prevQ = questionsRef.current.find((item) => item.id === q.id);
+                if (prevQ) replaceQuestionInList({ ...prevQ, evalResult: evalRes.evalResult });
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(3, Math.max(1, targets.length)) }, () => worker()));
+          };
+
+          const ungraded = allQs.filter((q) => !q.evalResult);
+          if (ungraded.length > 0) await runBatch(ungraded);
+
+          let fin = await api.evaluations.finalize(session.id, newOpId('eval-fin'));
+          if (fin.status === 'partial' && fin.missing_question_ids.length > 0) {
+            const missingQs = questionsRef.current.filter((q) => fin.status === 'partial' && fin.missing_question_ids.includes(q.id));
+            if (missingQs.length > 0) await runBatch(missingQs);
+            fin = await api.evaluations.finalize(session.id, newOpId('eval-fin-retry'));
+          }
+
+          const fullEval = await api.evaluations.get(session.id);
+          const finishedSession: InterviewSession = {
+            ...session,
+            ...fullEval.session,
+            sourceMode: session.sourceMode,
+            collectionId: session.collectionId,
+            collectionName: session.collectionName,
+            backedByServer: true,
+          };
+          questionsRef.current = fullEval.questions;
+          onUpdateQuestions(fullEval.questions);
+          onSessionStatus(finishedSession.status);
+          setBusyAction('');
+          setNotice(
+            fin.status === 'ok'
+              ? `使用模式 · 批改完成并已落库：${fullEval.questions.length} 题，综合 ${fin.overallScore} 分`
+              : `${fin.missing_question_ids.length} 题未完成判分，可在复盘页继续补评`,
+          );
+          onFinishInterview({
+            session: finishedSession,
+            questions: fullEval.questions,
+            savedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+          });
+        } catch (err) {
+          setBusyAction('');
+          setNotice(`批改中断：${err instanceof Error ? err.message : '请稍后重试交卷'}`);
+        }
+      })();
+      return;
+    }
+
     onSessionStatus('evaluating');
     let evaluated = questions.map((q): InterviewQuestionItem => q);
     for (const q of evaluated) {
@@ -311,7 +648,7 @@ export function MockInterviewPage({
     onSessionStatus(result.sessionStatus);
     setNotice(
       result.status === 'ok'
-        ? `批改完成并已保存面试记录：${result.questions.length} 题，综合 ${overallScore} 分`
+        ? `展示模式 · 批改完成并已保存面试记录：${result.questions.length} 题，综合 ${overallScore} 分`
         : `${result.missingQuestionIds.length} 题缺少判分结果，已标记为 evaluating`,
     );
     onFinishInterview({
@@ -559,11 +896,35 @@ export function MockInterviewPage({
               </div>
             ) : null}
 
+            {notice ? (
+              <div className="risk-banner">
+                <span className="kv-key">提示</span>
+                <span>{notice}</span>
+              </div>
+            ) : null}
+
             <div className="action-row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn btn-primary" disabled={!canStart} onClick={handleStart}>
+              {session && (session.status === 'in_progress' || session.status === 'completed') && activeQuestions.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onSetRunning(true)}
+                >
+                  <span>继续进行中场次</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!canStart || Boolean(busyAction)}
+                onClick={handleStart}
+              >
                 <Play size={14} aria-hidden="true" />
                 <span>
-                  开始{sourceMode === 'original_questions' ? '原题练习' : mode === 'strict' ? '实战面试' : '练习面试'}
+                  {busyAction === 'starting'
+                    ? '准备题目中…'
+                    : `开始${sourceMode === 'original_questions' ? '原题练习' : mode === 'strict' ? '实战面试' : '练习面试'}`}
                 </span>
               </button>
             </div>
@@ -597,11 +958,11 @@ export function MockInterviewPage({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={session.status === 'evaluated'}
+            disabled={session.status === 'evaluated' || Boolean(busyAction)}
             onClick={handleHandIn}
           >
             <CheckCircle2 size={14} aria-hidden="true" />
-            <span>交卷并逐题批改</span>
+            <span>{busyAction === 'evaluating' ? '批改中…' : '交卷并逐题批改'}</span>
           </button>
         </div>
       </div>
@@ -708,11 +1069,11 @@ export function MockInterviewPage({
                   <button
                     type="button"
                     className="btn btn-ghost"
-                    disabled={session.status === 'completed'}
+                    disabled={session.status === 'completed' || Boolean(busyAction)}
                     onClick={handleSkip}
                   >
                     <SkipForward size={14} aria-hidden="true" />
-                    <span>跳过</span>
+                    <span>{busyAction === 'skipping' ? '跳过中…' : '跳过'}</span>
                   </button>
                 </>
               ) : (
@@ -727,12 +1088,21 @@ export function MockInterviewPage({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!answerDraft.trim() || session.status === 'completed' || session.status === 'evaluated'}
+              disabled={
+                !answerDraft.trim() ||
+                session.status === 'completed' ||
+                session.status === 'evaluated' ||
+                Boolean(busyAction)
+              }
               onClick={handleSubmitAnswer}
             >
               <Send size={14} aria-hidden="true" />
               <span>
-                {currentQ.followupCount >= currentQ.followupLimit ? '提交并下一题' : '提交回答'}
+                {busyAction === 'answering'
+                  ? '面试官思考中…'
+                  : currentQ.followupCount >= currentQ.followupLimit
+                    ? '提交并下一题'
+                    : '提交回答'}
               </span>
             </button>
           </div>

@@ -168,6 +168,62 @@ export function createResumeRepo(db: Db): ResumePort {
         return v.rows[0] as unknown as ResumeVersionRow;
       });
     },
+    async rename(clientId, resumeId, title) {
+      const rows = await db.query(
+        `UPDATE resumes SET title = $3, updated_at = NOW()
+          WHERE id = $1 AND client_id = $2 AND is_deleted = false
+         RETURNING ${RESUME_COLS}`,
+        [resumeId, clientId, title],
+      );
+      return rows[0] ? (rows[0] as unknown as ResumeRow) : null;
+    },
+    async softDelete(clientId, resumeId) {
+      const rows = await db.query(
+        `UPDATE resumes SET is_deleted = true, updated_at = NOW()
+          WHERE id = $1 AND client_id = $2 AND is_deleted = false
+         RETURNING id`,
+        [resumeId, clientId],
+      );
+      return rows.length > 0;
+    },
+    async updateVersion(clientId, resumeId, versionId, patch) {
+      const sets: string[] = ['updated_at = NOW()'];
+      const params: unknown[] = [versionId, resumeId, clientId];
+      if (patch.sections_json !== undefined) {
+        params.push(JSON.stringify(patch.sections_json));
+        sets.push(`sections_json = $${params.length}::jsonb`);
+      }
+      if (patch.content_md !== undefined) {
+        params.push(patch.content_md);
+        sets.push(`content_md = $${params.length}`);
+      }
+      if (patch.last_analysis_report_json !== undefined) {
+        params.push(patch.last_analysis_report_json === null ? null : JSON.stringify(patch.last_analysis_report_json));
+        sets.push(`last_analysis_report_json = $${params.length}::jsonb`);
+      }
+      if (patch.analysis_mode !== undefined) {
+        params.push(patch.analysis_mode);
+        sets.push(`analysis_mode = $${params.length}`);
+      }
+      if (patch.target_jd_text !== undefined) {
+        params.push(patch.target_jd_text);
+        sets.push(`target_jd_text = $${params.length}`);
+      }
+      if (patch.used_exemplar_rag !== undefined) {
+        params.push(patch.used_exemplar_rag);
+        sets.push(`used_exemplar_rag = $${params.length}`);
+      }
+      const rows = await db.query(
+        `UPDATE resume_versions SET ${sets.join(', ')}
+          WHERE id = $1 AND resume_id = $2 AND client_id = $3 AND is_deleted = false
+         RETURNING ${VER_COLS}`,
+        params,
+      );
+      if (rows[0]) {
+        await db.query(`UPDATE resumes SET updated_at = NOW() WHERE id = $1 AND client_id = $2`, [resumeId, clientId]);
+      }
+      return rows[0] ? (rows[0] as unknown as ResumeVersionRow) : null;
+    },
   };
 }
 
@@ -324,6 +380,15 @@ export function createInterviewRepo(db: Db): InterviewPort {
         params,
       );
       return rows[0] ? (rows[0] as unknown as InterviewSessionRow) : null;
+    },
+    async softDeleteSession(clientId, sessionId) {
+      const rows = await db.query(
+        `UPDATE interview_sessions SET is_deleted = true, updated_at = NOW()
+          WHERE id = $1 AND client_id = $2 AND is_deleted = false
+          RETURNING id`,
+        [sessionId, clientId],
+      );
+      return rows.length > 0;
     },
   };
 }

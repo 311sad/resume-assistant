@@ -8,3 +8,4 @@ dist/
 Thumbs.db
 _backup_frontend_mock/
 .hallmark/
+server/.storage/

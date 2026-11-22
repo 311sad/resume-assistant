@@ -2,12 +2,13 @@ import { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { FileUp, Image as ImageIcon, Play, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { api } from '../api/client';
 import {
   collectOriginalQuestions,
   distillSkillFromPosts,
   extractOriginalQuestions,
 } from '../domain/experienceCollection';
-import { InterviewExperiencePost, InterviewSkill } from '../types';
+import { InterviewExperiencePost, InterviewSkill, ModelConfigMap } from '../types';
 
 interface ExperienceCollectionWorkspaceProps {
   collections: InterviewSkill[];
@@ -19,6 +20,9 @@ interface ExperienceCollectionWorkspaceProps {
   onImportPostToCollection: (collectionId: string) => void;
   onLaunchSkillInterview: (collectionId: string) => void;
   onLaunchOriginalPractice: (collectionId: string) => void;
+  backendLive?: boolean;
+  canUseSkillApi?: boolean;
+  modelConfig?: ModelConfigMap;
 }
 
 export function ExperienceCollectionWorkspace({
@@ -31,11 +35,16 @@ export function ExperienceCollectionWorkspace({
   onImportPostToCollection,
   onLaunchSkillInterview,
   onLaunchOriginalPractice,
+  backendLive = false,
+  canUseSkillApi = false,
+  modelConfig,
 }: ExperienceCollectionWorkspaceProps) {
   const [selectedId, setSelectedId] = useState<string>(collections[0]?.id ?? '');
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newRole, setNewRole] = useState(defaultJobRole || 'AI Agent 开发');
+  const [distilling, setDistilling] = useState(false);
+  const [distillError, setDistillError] = useState('');
 
   const [editingSkill, setEditingSkill] = useState(false);
   const [skillDraft, setSkillDraft] = useState({
@@ -69,7 +78,42 @@ export function ExperienceCollectionWorkspace({
   };
 
   const handleDistillSkill = () => {
-    if (!active) return;
+    if (!active || distilling) return;
+    setDistillError('');
+    if (backendLive && canUseSkillApi && modelConfig && active.posts.length > 0) {
+      setDistilling(true);
+      const postsMd = active.posts
+        .map((p, idx) => `### 面经 ${idx + 1}：${p.title}\n${p.contentMd}`)
+        .join('\n\n');
+      void api.knowledge
+        .distillSkill(
+          {
+            name: active.name,
+            company: active.company,
+            jobRole: active.jobRole,
+            postsMd,
+          },
+          modelConfig,
+        )
+        .then((res) => {
+          onUpdateCollection({
+            ...active,
+            skillGenerated: true,
+            skillUpdatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+            projectWeight: res.skill.projectWeight,
+            baguWeight: res.skill.baguWeight,
+            styleTone: res.skill.styleTone,
+            followupRules: res.skill.followupRules.length ? res.skill.followupRules : active.followupRules,
+            hotTopics: res.skill.hotTopics.length ? res.skill.hotTopics : active.hotTopics,
+          });
+          setEditingSkill(false);
+        })
+        .catch((err) => {
+          setDistillError(`提炼失败：${err instanceof Error ? err.message : '请检查模型 API 配置'}`);
+        })
+        .finally(() => setDistilling(false));
+      return;
+    }
     const distilled = distillSkillFromPosts(active);
     onUpdateCollection(distilled);
     setEditingSkill(false);
@@ -266,11 +310,17 @@ export function ExperienceCollectionWorkspace({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={active.posts.length === 0}
+                  disabled={active.posts.length === 0 || distilling}
                   onClick={handleDistillSkill}
                 >
                   <Sparkles size={13} aria-hidden="true" />
-                  <span>{active.skillGenerated ? '重新提炼 Skill' : '提炼为 Skill'}</span>
+                  <span>
+                    {distilling
+                      ? '提炼中…'
+                      : active.skillGenerated
+                        ? '重新提炼 Skill'
+                        : '提炼为 Skill'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -282,6 +332,13 @@ export function ExperienceCollectionWorkspace({
                 </button>
               </div>
             </div>
+
+            {distillError ? (
+              <div className="risk-banner">
+                <span className="kv-key">提炼异常</span>
+                <span>{distillError}</span>
+              </div>
+            ) : null}
 
             {/* 已提炼的可复用 Skill 卡片 */}
             {active.skillGenerated ? (

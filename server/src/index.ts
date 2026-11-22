@@ -5,7 +5,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createDispatcher } from '../../functions/index.ts';
-import type { ApiRequest, ApiResponse } from '../../functions/_shared/http.ts';
+import type { ApiRequest, ApiResponse, UploadedFile } from '../../functions/_shared/http.ts';
 import { createDb } from './db.ts';
 import { createServices } from './services.ts';
 
@@ -23,7 +23,7 @@ if (!databaseUrl) {
 const db = createDb(databaseUrl);
 const dispatcher = createDispatcher(createServices(db));
 
-async function readBody(req: IncomingMessage): Promise<unknown> {
+async function readPayload(req: IncomingMessage): Promise<{ body: unknown; files?: UploadedFile[] }> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -34,24 +34,53 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
     }
     chunks.push(buf);
   }
-  if (chunks.length === 0) return null;
-  const raw = Buffer.concat(chunks).toString('utf8');
-  if (!raw.trim()) return null;
+  if (chunks.length === 0) return { body: null };
+  const buffer = Buffer.concat(chunks);
+  const contentType = String(req.headers['content-type'] ?? '');
+
+  if (contentType.toLowerCase().includes('multipart/form-data')) {
+    const webReq = new Request('http://127.0.0.1/upload', {
+      method: 'POST',
+      headers: { 'content-type': contentType },
+      body: buffer,
+    });
+    const form = await webReq.formData();
+    const fields: Record<string, string> = {};
+    const files: UploadedFile[] = [];
+    for (const [key, value] of form.entries()) {
+      if (typeof value === 'string') {
+        fields[key] = value;
+      } else {
+        const bytes = new Uint8Array(await value.arrayBuffer());
+        files.push({
+          filename: value.name || 'upload.bin',
+          contentType: value.type || 'application/octet-stream',
+          bytes,
+        });
+      }
+    }
+    return { body: fields, files };
+  }
+
+  const raw = buffer.toString('utf8');
+  if (!raw.trim()) return { body: null };
   try {
-    return JSON.parse(raw) as unknown;
+    return { body: JSON.parse(raw) as unknown };
   } catch {
-    // 解析类端点以后会传原文，非 JSON 时保留字符串由 handler 自己判
-    return raw;
+    return { body: raw };
   }
 }
 
-function toApiRequest(req: IncomingMessage, body: unknown): ApiRequest {
+function toApiRequest(req: IncomingMessage, payload: { body: unknown; files?: UploadedFile[] }): ApiRequest {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
   let path = url.pathname;
   if (path.startsWith(API_PREFIX)) path = path.slice(API_PREFIX.length) || '/';
   const headers: Record<string, string> = {};
   for (const [key, value] of Object.entries(req.headers)) {
     headers[key] = Array.isArray(value) ? value.join(',') : String(value ?? '');
+  }
+  if (!headers['x-real-ip'] && req.socket?.remoteAddress) {
+    headers['x-real-ip'] = req.socket.remoteAddress;
   }
   const query: Record<string, string> = {};
   url.searchParams.forEach((value, key) => {
@@ -61,7 +90,7 @@ function toApiRequest(req: IncomingMessage, body: unknown): ApiRequest {
   if (method !== 'GET' && method !== 'POST' && method !== 'PATCH' && method !== 'PUT' && method !== 'DELETE') {
     throw Object.assign(new Error(`不支持的方法 ${method}`), { status: 405, code: 'ROUTE_NOT_FOUND' });
   }
-  return { method, path, query, headers, body, params: {} };
+  return { method, path, query, headers, body: payload.body, params: {}, files: payload.files };
 }
 
 async function write(res: ServerResponse, out: ApiResponse): Promise<void> {
@@ -94,7 +123,7 @@ async function write(res: ServerResponse, out: ApiResponse): Promise<void> {
 const server = createServer((req, res) => {
   void (async () => {
     try {
-      const apiReq = toApiRequest(req, await readBody(req));
+      const apiReq = toApiRequest(req, await readPayload(req));
       const out = await dispatcher.handle(apiReq);
       await write(res, out);
     } catch (err) {

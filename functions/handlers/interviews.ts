@@ -85,11 +85,20 @@ export async function createInterview(ctx: HandlerCtx): Promise<unknown> {
   const jdId = typeof (body.jdId ?? body.jd_id) === 'string' && String(body.jdId ?? body.jd_id).trim()
     ? String(body.jdId ?? body.jd_id).trim()
     : null;
+  const targetJdTextOverride =
+    typeof body.targetJdText === 'string' && body.targetJdText.trim() ? body.targetJdText.trim() : '';
+  const sourceMode = body.sourceMode === 'original_questions' ? 'original_questions' : 'skill_project';
+  const originalQuestions = Array.isArray(body.originalQuestions)
+    ? body.originalQuestions.map((x) => String(x ?? '').trim()).filter(Boolean)
+    : [];
+  const collectionName =
+    typeof body.collectionName === 'string' && body.collectionName.trim() ? body.collectionName.trim() : '';
   const skillIds = Array.isArray(body.skillIds)
     ? body.skillIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     : [];
 
   const jd = jdId ? await ctx.services.targetJds.get(ctx.clientId, jdId) : null;
+  const effectiveJdText = jd?.content_md ?? targetJdTextOverride;
   const persona = await ctx.services.personas.get(ctx.clientId);
   const jobRole =
     (typeof body.jobRole === 'string' && body.jobRole.trim()) ||
@@ -113,10 +122,70 @@ export async function createInterview(ctx: HandlerCtx): Promise<unknown> {
         return typeof cfg.projectWeight === 'number' ? cfg.projectWeight : 50;
       });
       const avgProject = weights.length ? weights.reduce((a, b) => a + b, 0) / weights.length : 50;
-      const projectCount = Math.max(1, Math.round((questionCount * avgProject) / 100));
+      const effectiveCount =
+        sourceMode === 'original_questions' && originalQuestions.length > 0
+          ? Math.min(questionCount, originalQuestions.length)
+          : questionCount;
+      const projectCount = Math.max(1, Math.round((effectiveCount * avgProject) / 100));
+
+      const baguPool =
+        sourceMode === 'original_questions' && originalQuestions.length > 0
+          ? await ctx.services.knowledge.listBaguForSearch({
+              clientId: ctx.clientId,
+              jobRole,
+              withEmbeddings: false,
+            })
+          : [];
 
       const sessionId = ctx.services.newId('sess');
-      const slots: InterviewQuestionRow[] = Array.from({ length: questionCount }, (_, i) => {
+      const slots: InterviewQuestionRow[] = Array.from({ length: effectiveCount }, (_, i) => {
+        if (sourceMode === 'original_questions' && originalQuestions[i]) {
+          const stem = originalQuestions[i];
+          const hit = baguPool.length
+            ? searchHybrid({
+                corpus: filterByJobRole(
+                  baguPool.map((r) => ({
+                    id: r.id,
+                    clientId: r.client_id,
+                    jobRole: r.job_role,
+                    category: r.category,
+                    title: r.title,
+                    contentMd: r.content_md,
+                  })),
+                  jobRole,
+                ),
+                corpusKey: `bagu:${ctx.clientId}:${jobRole}:orig`,
+                query: stem,
+                topK: 1,
+              }).hits[0]
+            : null;
+          const qid = `${sessionId}:q${i + 1}`;
+          return {
+            id: qid,
+            client_id: ctx.clientId,
+            session_id: sessionId,
+            seq_index: i + 1,
+            question_type: 'bagu',
+            prepared: true,
+            main_question_text: stem,
+            source_trace_json: {
+              resumeSection: '面经原题练习',
+              jdRequirement: effectiveJdText ? effectiveJdText.split('\n').find((l) => l.trim())?.slice(0, 60) ?? '目标 JD' : '原题专项',
+              skillTopic: collectionName ? `${collectionName} · 原题 #${i + 1}` : `面经原题 #${i + 1}`,
+            },
+            bound_bagu_chunk_id: hit?.doc.id ?? null,
+            followup_count: 0,
+            followup_limit: maxFollowups,
+            pending_action: null,
+            last_op_id: null,
+            is_skipped: false,
+            viewed_analysis_in_practice: false,
+            practice_flags_json: [],
+            qa_thread_json: [{ id: `${qid}:t0`, role: 'interviewer', content: stem }],
+            eval_result_json: null,
+          };
+        }
+
         const questionType: 'project' | 'bagu' = i < projectCount ? 'project' : 'bagu';
         const skill = skills[i % Math.max(skills.length, 1)];
         const cfg = (skill?.skill_config_json ?? {}) as Record<string, unknown>;
@@ -131,7 +200,9 @@ export async function createInterview(ctx: HandlerCtx): Promise<unknown> {
           main_question_text: null,
           source_trace_json: {
             resumeSection: questionType === 'project' ? `项目经历 #${i + 1}` : '专业技能',
-            jdRequirement: jd ? jd.content_md.split('\n').find((l) => l.trim())?.slice(0, 60) ?? jd.title : '通用模式',
+            jdRequirement: effectiveJdText
+              ? effectiveJdText.split('\n').find((l) => l.trim())?.slice(0, 60) ?? jd?.title ?? '目标 JD'
+              : '通用模式',
             skillTopic: skill
               ? `${skill.company}：${topics[i % Math.max(topics.length, 1)] ?? skill.name}`
               : '综合能力考察',
@@ -155,13 +226,13 @@ export async function createInterview(ctx: HandlerCtx): Promise<unknown> {
           client_id: ctx.clientId,
           resume_version_id: resumeVersionId,
           jd_id: jdId,
-          target_jd_text: jd?.content_md ?? '',
+          target_jd_text: effectiveJdText,
           skill_id: skillIds[0] ?? null,
           skill_ids_json: skillIds,
           mode,
           analysis_mode: analysisMode,
           job_role: jobRole,
-          total_questions: questionCount,
+          total_questions: effectiveCount,
           max_followups: maxFollowups,
           status: 'in_progress',
           overall_score: null,
@@ -241,11 +312,13 @@ export async function prepareInterviewQuestion(ctx: HandlerCtx): Promise<unknown
         : rows.find((r) => !used.has(r.id)) ?? rows[0];
 
       const resumeVer = await ctx.services.resumes.getVersion(ctx.clientId, found.session.resume_version_id);
+      const persona = await ctx.services.personas.get(ctx.clientId);
       const llmRes = await ctx.llm.chat({
         stage: 'interviewer',
         jsonMode: true,
         messages: buildInterviewerQuestionPrompt({
           jobRole: found.session.job_role,
+          stage: persona?.stage,
           mode: found.session.mode,
           skillLabels: [String(question.source_trace_json?.skillTopic ?? '工程能力')],
           referenceChunk: {
@@ -333,6 +406,7 @@ export async function submitInterviewAnswer(ctx: HandlerCtx): Promise<unknown> {
       const chunk = question.bound_bagu_chunk_id
         ? await ctx.services.knowledge.getBagu(ctx.clientId, question.bound_bagu_chunk_id)
         : null;
+      const persona = await ctx.services.personas.get(ctx.clientId);
       const nextRound = question.followup_count + 1;
 
       const llmRes = await ctx.llm.chat({
@@ -340,6 +414,7 @@ export async function submitInterviewAnswer(ctx: HandlerCtx): Promise<unknown> {
         jsonMode: true,
         messages: buildInterviewerQuestionPrompt({
           jobRole: found.session.job_role,
+          stage: persona?.stage,
           mode: found.session.mode,
           skillLabels: [String(question.source_trace_json?.skillTopic ?? '')],
           referenceChunk: {
@@ -429,7 +504,23 @@ export async function skipInterviewQuestion(ctx: HandlerCtx): Promise<unknown> {
     practice_flags_json: flags,
     pending_action: null,
   });
-  return { question: toQuestionView(updated ?? q, false) };
+  const remaining = found.questions.find(
+    (item) => item.seq_index > q.seq_index && !item.is_skipped && !item.eval_result_json,
+  );
+  if (!remaining) {
+    await ctx.services.interviews.updateSession(ctx.clientId, sid, { status: 'completed' });
+  }
+  return {
+    action: remaining ? 'NEXT_QUESTION' : 'COMPLETED',
+    nextQuestionId: remaining?.id ?? null,
+    question: toQuestionView(updated ?? q, false),
+  };
+}
+
+export async function deleteInterview(ctx: HandlerCtx): Promise<unknown> {
+  const deleted = await ctx.services.interviews.softDeleteSession(ctx.clientId, ctx.req.params.sid);
+  if (!deleted) throw new ApiError('NOT_FOUND', `面试会话 ${ctx.req.params.sid} 不存在`);
+  return { deleted: true, id: ctx.req.params.sid };
 }
 
 export async function getInterviewQuestionAnalysis(ctx: HandlerCtx): Promise<unknown> {

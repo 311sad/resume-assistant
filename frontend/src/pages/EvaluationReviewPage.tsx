@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { BookmarkPlus, Check, Trash2, X } from 'lucide-react';
+import { BookmarkPlus, Check, Download, Trash2, X } from 'lucide-react';
 import { BaguChunk, InterviewQuestionItem, InterviewRecord, InterviewSession } from '../types';
 
 const STATUS_LABEL: Record<InterviewSession['status'], string> = {
@@ -28,6 +28,8 @@ interface EvaluationReviewPageProps {
   existingMistakeQuestionTitles: string[];
   onCommitMistakes: (selectedQuestionIds: string[], sourceQuestions: InterviewQuestionItem[], sourceSession: InterviewSession | null) => void;
   onAskCopilotQuestion: (questionTitle: string) => void;
+  onResumeEvaluation?: (sessionId: string) => void;
+  resumingEvaluation?: boolean;
 }
 
 export function EvaluationReviewPage({
@@ -41,6 +43,8 @@ export function EvaluationReviewPage({
   existingMistakeQuestionTitles,
   onCommitMistakes,
   onAskCopilotQuestion,
+  onResumeEvaluation,
+  resumingEvaluation = false,
 }: EvaluationReviewPageProps) {
   const activeRecord =
     records.find((r) => r.session.id === activeRecordId) ?? records[0] ?? null;
@@ -137,9 +141,60 @@ export function EvaluationReviewPage({
 
           {activeRecord ? (
             <div className="toolbar-group">
+              {(activeRecord.session.status === 'evaluating' || activeRecord.session.status === 'completed') &&
+              activeRecord.session.backedByServer &&
+              onResumeEvaluation ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={resumingEvaluation}
+                  onClick={() => onResumeEvaluation(activeRecord.session.id)}
+                >
+                  <span>{resumingEvaluation ? '补评中…' : '继续补评'}</span>
+                </button>
+              ) : null}
               <span className="chip">
                 {activeRecord.session.sourceMode === 'original_questions' ? '面经原题' : 'Skill 结合项目'}
               </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                aria-label="导出整场复盘 Markdown"
+                title="导出复盘（含 AI 辅助生成标识）"
+                onClick={() => {
+                  const lines: string[] = [
+                    `# OfferSpec 模拟面试复盘报告`,
+                    ``,
+                    `- 岗位：${activeRecord.session.jobRole}`,
+                    `- 模式：${activeRecord.session.mode === 'strict' ? '实战模式' : '练习模式'}`,
+                    `- 综合得分：${normalizedScore} / 100`,
+                    ``,
+                  ];
+                  for (const q of questions) {
+                    const ev = q.evalResult;
+                    lines.push(`## Q${q.seqIndex}. ${q.mainQuestion}`);
+                    lines.push(`- 得分：${q.isSkipped ? 0 : (ev?.score ?? 0)} / ${ev?.maxScore ?? 10}`);
+                    if (ev?.hitPoints?.length) lines.push(`- 踩中得分点：${ev.hitPoints.join('；')}`);
+                    if (ev?.missedPoints?.length) lines.push(`- 遗漏失分点：${ev.missedPoints.join('；')}`);
+                    if (ev?.standardAnswerMd) {
+                      lines.push(``, `### 参考标准答案`, ev.standardAnswerMd);
+                    }
+                    if (ev?.baguSourceQuote) lines.push(``, `> 溯源：${ev.baguSourceQuote}`);
+                    lines.push(``);
+                  }
+                  lines.push('---');
+                  lines.push('> AI 生成合成内容标识：本复盘评判、得失点剖析与标准答案由 OfferSpec AI 辅助生成，仅供参考。');
+                  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `offerspec-review-${activeRecord.session.id.slice(0, 12)}.md`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <Download size={14} aria-hidden="true" />
+              </button>
               <button
                 type="button"
                 className="btn btn-ghost btn-icon-only"

@@ -10,6 +10,7 @@
     "dev": "node --watch --env-file=.env src/index.ts",
     "start": "node --env-file=.env src/index.ts",
     "seed": "node --env-file=.env src/seed.ts",
+    "embed:bagu": "node --env-file=.env ../db/embed_offline.ts",
     "unit": "node --env-file=.env src/unit.ts",
     "smoke": "node --env-file=.env src/smoke.ts",
     "check": "tsc --noEmit"

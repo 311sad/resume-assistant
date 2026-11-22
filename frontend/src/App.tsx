@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
-import { api, newOpId, probeBackend, streamCopilot } from './api/client';
+import {
+  api,
+  hasStageApiConfigured,
+  newOpId,
+  probeBackendInfo,
+  streamCopilot,
+  type BackendProbeInfo,
+} from './api/client';
 import { ModelConfigModal } from './components/ModelConfigModal';
 import { ImportPayload, MultimodalImportModal } from './components/MultimodalImportModal';
 import { AssistantDraft, ResumeWorkspacePage } from './pages/ResumeWorkspacePage';
@@ -54,8 +61,10 @@ import { MistakeBookPage } from './pages/MistakeBookPage';
 import { InterviewLaunchPreset, MockInterviewPage } from './pages/MockInterviewPage';
 import {
   AnalysisMode,
+  AppRunMode,
   BaguChunk,
   CopilotMessage,
+  DiffSuggestion,
   ExemplarChunk,
   InterviewMode,
   InterviewQuestionItem,
@@ -63,6 +72,7 @@ import {
   InterviewSession,
   InterviewSkill,
   MistakeItem,
+  ModelStageKey,
   ModelConfigMap,
   NavTab,
   ResumeDocument,
@@ -167,6 +177,9 @@ export function App() {
   // 匿名工作区身份：首访生成、本机保存，换设备可复制找回（需在依赖它的本地持久化状态之前初始化）
   const [clientId, setClientId] = useState(getOrCreateClientId);
   const backendLiveRef = useRef(false);
+  const [backendInfo, setBackendInfo] = useState<BackendProbeInfo>({ live: false, llmMode: 'stub' });
+  const syncedResumeIdsRef = useRef<Set<string>>(new Set());
+  const editSyncTimerRef = useRef<number | null>(null);
 
   // 多简历状态：每份简历独立维护版本链（modules 真源）及按版本归档的分析结果
   const [resumes, setResumes] = useState<ResumeDocument[]>(() => {
@@ -220,6 +233,7 @@ export function App() {
     readWorkspaceJson<InterviewRecord[]>(clientId, 'interview_records', []),
   );
   const [activeRecordId, setActiveRecordId] = useState<string>('');
+  const [resumingEval, setResumingEval] = useState(false);
   const [launchPreset, setLaunchPreset] = useState<InterviewLaunchPreset | null>(null);
 
   // Mistake book state
@@ -267,21 +281,25 @@ export function App() {
     window.history.replaceState({}, '', url.toString());
   }, [activeTab]);
 
-  // 后端在线时自动拉取真实数据（含 241 条八股种子）；离线时保持本地演示兜底
+  // 后端在线时自动拉取真实数据（含 241 条八股种子与持久化简历）；离线时保持本地展示模式兜底
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const live = await probeBackend();
-      backendLiveRef.current = live;
-      if (!live || cancelled) return;
+      const info = await probeBackendInfo();
+      backendLiveRef.current = info.live;
+      if (cancelled) return;
+      setBackendInfo(info);
+      if (!info.live) return;
 
-      const [pRes, baguRes, exRes, skillRes, jdRes, mkRes] = await Promise.allSettled([
+      const [pRes, baguRes, exRes, skillRes, jdRes, mkRes, resumesRes, interviewsRes] = await Promise.allSettled([
         api.persona.get(),
         api.knowledge.listBagu({ limit: 300 }),
         api.knowledge.listExemplars(),
         api.knowledge.listSkills(),
         api.jds.list(),
         api.mistakes.list(),
+        api.resumes.list(),
+        api.interviews.list(),
       ]);
       if (cancelled) return;
 
@@ -310,6 +328,107 @@ export function App() {
       if (mkRes.status === 'fulfilled' && mkRes.value.items.length > 0) {
         setMistakes(mkRes.value.items as MistakeItem[]);
       }
+      if (resumesRes.status === 'fulfilled' && resumesRes.value.items.length > 0) {
+        const details = await Promise.allSettled(
+          resumesRes.value.items.map((item) => api.resumes.get(item.id)),
+        );
+        if (cancelled) return;
+        const docs: ResumeDocument[] = [];
+        for (const d of details) {
+          if (d.status !== 'fulfilled' || d.value.versions.length === 0) continue;
+          const { resume, versions: vers } = d.value;
+          syncedResumeIdsRef.current.add(resume.id);
+          const analysisByVersion: Record<string, VersionAnalysisSnapshot> = {};
+          const mappedVersions: ResumeVersion[] = vers.map((v) => {
+            if (v.lastAnalysisReport && typeof v.lastAnalysisReport === 'object') {
+              const snap = v.lastAnalysisReport as Partial<VersionAnalysisSnapshot>;
+              if (Array.isArray(snap.suggestions)) {
+                analysisByVersion[v.id] = {
+                  versionId: v.id,
+                  analyzedJdId: String(snap.analyzedJdId ?? ''),
+                  analyzedJdTitle: String(snap.analyzedJdTitle ?? '通用基准诊断'),
+                  analyzedAt: String(snap.analyzedAt ?? ''),
+                  suggestions: snap.suggestions as DiffSuggestion[],
+                  analysisNote: typeof snap.analysisNote === 'string' ? snap.analysisNote : undefined,
+                  engine: snap.engine === 'api' || snap.engine === 'demo' ? snap.engine : undefined,
+                  globalSummary: Array.isArray(snap.globalSummary) ? snap.globalSummary : undefined,
+                };
+              }
+            }
+            return {
+              id: v.id,
+              versionNo: v.versionNo,
+              label: v.label,
+              createdAt: v.createdAt,
+              changeSummary: v.changeSummary,
+              contentMd: v.contentMd,
+              modules: v.modules,
+            };
+          });
+          docs.push({
+            id: resume.id,
+            title: resume.title,
+            createdAt: resume.createdAt,
+            updatedAt: mappedVersions[mappedVersions.length - 1]?.createdAt ?? resume.createdAt,
+            activeVersionId:
+              resume.currentVersionId ?? mappedVersions[mappedVersions.length - 1].id,
+            versions: mappedVersions,
+            analysisByVersion,
+          });
+        }
+        if (docs.length > 0) {
+          setResumes(docs);
+          setActiveResumeId((prev) => (docs.some((d) => d.id === prev) ? prev : docs[0].id));
+        }
+      }
+      if (interviewsRes.status === 'fulfilled' && interviewsRes.value.items.length > 0) {
+        const list = interviewsRes.value.items;
+        // 断点恢复：若存在进行中的会话，拉取其完整题目与进度
+        const activeInProgress = list.find((s) => s.status === 'in_progress');
+        if (activeInProgress) {
+          try {
+            const detail = await api.interviews.get(activeInProgress.id);
+            if (!cancelled) {
+              setInterviewSession({
+                ...detail.session,
+                sourceMode: detail.session.sourceMode ?? 'skill_project',
+                backedByServer: true,
+              });
+              setInterviewQuestions(detail.questions);
+              setInterviewMode(detail.session.mode);
+            }
+          } catch {
+            // 忽略单条恢复失败
+          }
+        }
+        // 拉取历史已交卷/批改中/已批改记录（最近 12 场）
+        const finishedList = list.filter((s) => s.status !== 'in_progress').slice(0, 12);
+        if (finishedList.length > 0) {
+          const evalDetails = await Promise.allSettled(
+            finishedList.map((s) => api.evaluations.get(s.id)),
+          );
+          if (!cancelled) {
+            const restored: InterviewRecord[] = [];
+            for (const item of evalDetails) {
+              if (item.status !== 'fulfilled') continue;
+              const sess: InterviewSession = {
+                ...item.value.session,
+                sourceMode: item.value.session.sourceMode ?? 'skill_project',
+                backedByServer: true,
+              };
+              restored.push({
+                session: sess,
+                questions: item.value.questions,
+                savedAt: sess.createdAt ? new Date(sess.createdAt).toLocaleString('zh-CN', { hour12: false }) : '历史记录',
+              });
+            }
+            if (restored.length > 0) {
+              setInterviewRecords(restored);
+              setActiveRecordId((prev) => (restored.some((r) => r.session.id === prev) ? prev : restored[0].session.id));
+            }
+          }
+        }
+      }
     })();
     return () => {
       cancelled = true;
@@ -328,6 +447,22 @@ export function App() {
 
   /* 阶段实际生效的配置由「模型库 + 绑定」解析，线上载荷口径不变 */
   const modelConfig = useMemo(() => resolveModelConfigMap(modelLibrary), [modelLibrary]);
+
+  /** 区分「使用模式」与「展示模式」：后端在线且具备真实 API 凭据（前端 Key 或服务端 real）时进入使用模式 */
+  const canUseApi = (stage: ModelStageKey = 'default'): boolean =>
+    backendInfo.live && (backendInfo.llmMode === 'real' || hasStageApiConfigured(modelConfig, stage));
+
+  const runMode: AppRunMode = useMemo(() => {
+    if (!backendInfo.live) return 'demo';
+    if (backendInfo.llmMode === 'real') return 'usage';
+    const hasAnyKey =
+      hasStageApiConfigured(modelConfig, 'default') ||
+      hasStageApiConfigured(modelConfig, 'resume_analysis') ||
+      hasStageApiConfigured(modelConfig, 'interviewer') ||
+      hasStageApiConfigured(modelConfig, 'evaluator') ||
+      hasStageApiConfigured(modelConfig, 'copilot');
+    return hasAnyKey ? 'usage' : 'demo';
+  }, [backendInfo, modelConfig]);
 
   const handleSaveModelLibrary = (next: ModelProfileLibrary) => {
     setModelLibrary(next);
@@ -382,6 +517,64 @@ export function App() {
     setResumes((prev) => prev.map((doc) => (doc.id === resumeId ? updater(doc) : doc)));
   };
 
+  /** 确保简历已存在于后端 PG（本地种子首次编辑/分析/追加版本时自动建档并映射正式 ID） */
+  const ensureResumeOnServer = async (
+    doc: ResumeDocument,
+    versionId: string,
+  ): Promise<{ resumeId: string; versionId: string } | null> => {
+    if (!backendLiveRef.current) return null;
+    if (syncedResumeIdsRef.current.has(doc.id)) {
+      return { resumeId: doc.id, versionId };
+    }
+    const targetVer = doc.versions.find((v) => v.id === versionId) ?? doc.versions[doc.versions.length - 1];
+    if (!targetVer) return null;
+    try {
+      const created = await api.resumes.create(
+        {
+          title: doc.title,
+          modules: targetVer.modules,
+          changeSummary: targetVer.changeSummary || '同步至工作区',
+        },
+        newOpId('res-sync'),
+      );
+      const serverResumeId = created.resume.id;
+      const serverVersionId = created.version.id;
+      syncedResumeIdsRef.current.add(serverResumeId);
+
+      setResumes((prev) =>
+        prev.map((item) => {
+          if (item.id !== doc.id) return item;
+          const nextAnalysis: Record<string, VersionAnalysisSnapshot> = {};
+          for (const [k, snap] of Object.entries(item.analysisByVersion)) {
+            const mappedKey = k === targetVer.id ? serverVersionId : k;
+            nextAnalysis[mappedKey] = { ...snap, versionId: mappedKey };
+          }
+          return {
+            ...item,
+            id: serverResumeId,
+            activeVersionId: item.activeVersionId === targetVer.id ? serverVersionId : item.activeVersionId,
+            versions: item.versions.map((v) =>
+              v.id === targetVer.id
+                ? {
+                    ...v,
+                    id: serverVersionId,
+                    versionNo: created.version.versionNo,
+                    label: created.version.label,
+                    contentMd: created.version.contentMd,
+                  }
+                : v,
+            ),
+            analysisByVersion: nextAnalysis,
+          };
+        }),
+      );
+      setActiveResumeId((prev) => (prev === doc.id ? serverResumeId : prev));
+      return { resumeId: serverResumeId, versionId: serverVersionId };
+    } catch {
+      return null;
+    }
+  };
+
   const handleSelectResume = (resumeId: string) => {
     setActiveResumeId(resumeId);
     setAssistantDraft(null);
@@ -395,12 +588,18 @@ export function App() {
     setResumes((prev) => [...prev, blank]);
     setActiveResumeId(blank.id);
     setAssistantDraft(null);
+    if (backendLiveRef.current) {
+      void ensureResumeOnServer(blank, blank.activeVersionId);
+    }
   };
 
   const handleRenameResume = (resumeId: string, nextTitle: string) => {
     const trimmed = nextTitle.trim();
     if (!trimmed) return;
     updateResumeById(resumeId, (doc) => ({ ...doc, title: trimmed, updatedAt: '刚刚' }));
+    if (backendLiveRef.current && syncedResumeIdsRef.current.has(resumeId)) {
+      void api.resumes.rename(resumeId, trimmed).catch(() => undefined);
+    }
   };
 
   const handleDeleteResume = (resumeId: string) => {
@@ -413,6 +612,10 @@ export function App() {
       return next;
     });
     setAssistantDraft(null);
+    if (backendLiveRef.current && syncedResumeIdsRef.current.has(resumeId)) {
+      syncedResumeIdsRef.current.delete(resumeId);
+      void api.resumes.remove(resumeId).catch(() => undefined);
+    }
   };
 
   const handleSelectVersion = (versionId: string) => {
@@ -420,17 +623,36 @@ export function App() {
     setAssistantDraft(null);
   };
 
-  /** 六模块字段是唯一真源：结构变更后单向重算 content_md 渲染产物 */
+  /** 六模块字段是唯一真源：结构变更后单向重算 content_md 渲染产物，并防抖同步到后端 */
   const handleUpdateActiveModules = (next: ResumeModules) => {
-    updateResumeById(activeResume.id, (doc) => ({
+    const targetDoc = activeResume;
+    const targetVerId = activeVersionId;
+    updateResumeById(targetDoc.id, (doc) => ({
       ...doc,
       updatedAt: '刚刚',
       versions: doc.versions.map((v) =>
-        v.id === activeVersionId
+        v.id === targetVerId
           ? { ...v, modules: next, contentMd: renderResumeContentMd(next), createdAt: '刚刚' }
           : v,
       ),
     }));
+    if (!backendLiveRef.current) return;
+    if (editSyncTimerRef.current !== null) window.clearTimeout(editSyncTimerRef.current);
+    editSyncTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        const synced = await ensureResumeOnServer(
+          {
+            ...targetDoc,
+            versions: targetDoc.versions.map((v) =>
+              v.id === targetVerId ? { ...v, modules: next, contentMd: renderResumeContentMd(next) } : v,
+            ),
+          },
+          targetVerId,
+        );
+        if (!synced) return;
+        await api.resumes.updateVersion(synced.resumeId, synced.versionId, { modules: next }).catch(() => undefined);
+      })();
+    }, 600);
   };
 
   const appendVersion = (
@@ -438,10 +660,14 @@ export function App() {
     action: string,
     changeSummary: string,
     snapshotForNewVersion?: Omit<VersionAnalysisSnapshot, 'versionId'>,
+    opIdOverride?: string,
   ) => {
+    const targetDoc = activeResume;
+    const parentVerId = activeVersionId;
     const nextNo = Math.max(...versions.map((v) => v.versionNo), 0) + 1;
+    const tempVerId = `ver-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const newVersion: ResumeVersion = {
-      id: `ver-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: tempVerId,
       versionNo: nextNo,
       label: `v${nextNo} ${action}`,
       createdAt: '刚刚',
@@ -449,18 +675,66 @@ export function App() {
       contentMd: renderResumeContentMd(modules),
       modules,
     };
-    updateResumeById(activeResume.id, (doc) => ({
+    updateResumeById(targetDoc.id, (doc) => ({
       ...doc,
       updatedAt: '刚刚',
-      activeVersionId: newVersion.id,
+      activeVersionId: tempVerId,
       versions: [...doc.versions, newVersion],
       analysisByVersion: snapshotForNewVersion
         ? {
             ...doc.analysisByVersion,
-            [newVersion.id]: { ...snapshotForNewVersion, versionId: newVersion.id },
+            [tempVerId]: { ...snapshotForNewVersion, versionId: tempVerId },
           }
         : doc.analysisByVersion,
     }));
+
+    if (!backendLiveRef.current) return;
+    void (async () => {
+      const synced = await ensureResumeOnServer(targetDoc, parentVerId);
+      if (!synced) return;
+      try {
+        const res = await api.resumes.createVersion(
+          synced.resumeId,
+          {
+            modules,
+            changeSummary,
+            parentVersionId: synced.versionId,
+            analysisMode,
+            targetJdText: activeJd?.contentMd ?? '',
+            usedExemplarRag: useExemplarRag,
+            report: snapshotForNewVersion ?? null,
+          },
+          opIdOverride ?? newOpId('ver'),
+        );
+        const serverVer = res.version;
+        updateResumeById(synced.resumeId, (doc) => {
+          const nextAnalysis = { ...doc.analysisByVersion };
+          if (nextAnalysis[tempVerId]) {
+            nextAnalysis[serverVer.id] = { ...nextAnalysis[tempVerId], versionId: serverVer.id };
+            delete nextAnalysis[tempVerId];
+          }
+          return {
+            ...doc,
+            activeVersionId: doc.activeVersionId === tempVerId ? serverVer.id : doc.activeVersionId,
+            versions: doc.versions.map((v) =>
+              v.id === tempVerId
+                ? {
+                    ...v,
+                    id: serverVer.id,
+                    versionNo: serverVer.versionNo,
+                    label: serverVer.label,
+                    contentMd: serverVer.contentMd,
+                    createdAt: serverVer.createdAt,
+                  }
+                : v,
+            ),
+            analysisByVersion: nextAnalysis,
+          };
+        });
+      } catch {
+        // 离线或写失败时保留本地版本快照，不阻断编辑
+      }
+    })();
   };
 
   const handleApplySuggestion = (
@@ -543,95 +817,241 @@ export function App() {
         analyzedAt: baseMeta.analyzedAt,
         suggestions: nextSuggestions,
       },
+      opId,
     );
     if (assistantDraft?.suggestionId === suggestionId) setAssistantDraft(null);
   };
 
   const handleRejectSuggestion = (suggestionId: string) => {
-    updateResumeById(activeResume.id, (doc) => {
-      const existing = doc.analysisByVersion[activeVersionId];
+    const targetDocId = activeResume.id;
+    const targetVerId = activeVersionId;
+    let nextSnapshot: VersionAnalysisSnapshot | null = null;
+    updateResumeById(targetDocId, (doc) => {
+      const existing = doc.analysisByVersion[targetVerId];
       if (!existing) return doc;
+      nextSnapshot = {
+        ...existing,
+        suggestions: existing.suggestions.map((s) =>
+          s.id === suggestionId ? { ...s, status: 'rejected' } : s,
+        ),
+      };
       return {
         ...doc,
         analysisByVersion: {
           ...doc.analysisByVersion,
-          [activeVersionId]: {
-            ...existing,
-            suggestions: existing.suggestions.map((s) =>
-              s.id === suggestionId ? { ...s, status: 'rejected' } : s,
-            ),
-          },
+          [targetVerId]: nextSnapshot,
         },
       };
     });
+    if (backendLiveRef.current && syncedResumeIdsRef.current.has(targetDocId) && nextSnapshot) {
+      void api.resumes
+        .updateVersion(targetDocId, targetVerId, { lastAnalysisReport: nextSnapshot })
+        .catch(() => undefined);
+    }
   };
 
-  /** 双阶分析：由是否选定目标 JD 自动决定按 JD / 通用模式，结果按「简历 + 版本」独立归档 */
+  /** 双阶分析：使用模式并发调后端宏观+单块真 LLM，展示模式走本地规则演示引擎 */
   const handleReanalyze = () => {
     const currentVer = activeVersion;
-    const targetResumeId = activeResume.id;
+    const targetDoc = activeResume;
     if (!currentVer) return;
     setAnalyzing(true);
     const jd = activeJd;
     const mode: AnalysisMode = jd ? 'jd_targeted' : 'general';
     const previous = currentAnalysis?.suggestions ?? [];
-    window.setTimeout(() => {
-      const fresh = analyzeLocally({
-        modules: currentVer.modules,
-        persona,
-        jd,
-        exemplars,
-        analysisMode: mode,
-        useExemplarRag,
-        previous,
-      });
-      const kept = previous.filter((s) => s.status !== 'pending' || !s.id.startsWith('local:'));
-      const keptIds = new Set(kept.map((s) => s.id));
-      const added = fresh.filter((s) => !keptIds.has(s.id));
-      const nextSuggestions = [...kept, ...added];
-      const nextNote = added.length
-        ? `新增 ${added.length} 条字段级建议（必填缺口 / 量化缺失 / 高风险虚词${jd ? ' / JD 考点' : ''}）`
-        : '本轮未新增建议：当前可检测规则均已覆盖';
 
-      updateResumeById(targetResumeId, (doc) => ({
-        ...doc,
-        analysisByVersion: {
-          ...doc.analysisByVersion,
-          [currentVer.id]: {
-            versionId: currentVer.id,
-            analyzedJdId: jd?.id ?? '',
-            analyzedJdTitle: jd ? jd.title : '通用基准诊断',
-            analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-            suggestions: nextSuggestions,
-            analysisNote: nextNote,
+    if (!canUseApi('resume_analysis')) {
+      window.setTimeout(() => {
+        const fresh = analyzeLocally({
+          modules: currentVer.modules,
+          persona,
+          jd,
+          exemplars,
+          analysisMode: mode,
+          useExemplarRag,
+          previous,
+        });
+        const kept = previous.filter((s) => s.status !== 'pending' || !s.id.startsWith('local:'));
+        const keptIds = new Set(kept.map((s) => s.id));
+        const added = fresh.filter((s) => !keptIds.has(s.id));
+        const nextSuggestions = [...kept, ...added];
+        const nextNote = added.length
+          ? `展示模式 · 新增 ${added.length} 条本地规则建议（配置模型 API 后自动切入使用模式）`
+          : '展示模式 · 当前可检测规则均已覆盖（配置模型 API 后可启用真实深度诊断）';
+        const snapshot: VersionAnalysisSnapshot = {
+          versionId: currentVer.id,
+          analyzedJdId: jd?.id ?? '',
+          analyzedJdTitle: jd ? jd.title : '通用基准诊断',
+          analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          suggestions: nextSuggestions,
+          analysisNote: nextNote,
+          engine: 'demo',
+        };
+        updateResumeById(targetDoc.id, (doc) => ({
+          ...doc,
+          analysisByVersion: { ...doc.analysisByVersion, [currentVer.id]: snapshot },
+        }));
+        setAnalyzing(false);
+      }, 360);
+      return;
+    }
+
+    void (async () => {
+      try {
+        const synced = await ensureResumeOnServer(targetDoc, currentVer.id);
+        if (!synced) throw new Error('简历同步后端失败，请检查后端服务状态');
+        // 分析前先把当前表单最新编辑刷入后端，防止防抖尚未完成
+        await api.resumes
+          .updateVersion(synced.resumeId, synced.versionId, { modules: currentVer.modules })
+          .catch(() => undefined);
+
+        const jdIdParam = jd && jd.id !== 'jd:adhoc' ? jd.id : null;
+        const globalPromise = api.resumes.analyzeGlobal(
+          synced.resumeId,
+          {
+            versionId: synced.versionId,
+            analysisMode: mode,
+            jdId: jdIdParam,
+            targetJdText: jd?.contentMd,
           },
-        },
-      }));
-      setAnalyzing(false);
-    }, 420);
+          newOpId('res-global'),
+          modelConfig,
+        );
+
+        const targets: Array<{ moduleKey: string; itemId: string }> = [];
+        for (const mod of currentVer.modules.modules) {
+          if (!mod.enabled) continue;
+          for (const entry of mod.entries) {
+            const hasVal = Object.values(entry.fields).some((v) => String(v ?? '').trim().length > 0);
+            if (hasVal) targets.push({ moduleKey: mod.moduleKey, itemId: entry.id });
+          }
+        }
+
+        // 并发度 3 逐块调用，规避云端 Function 单次超时
+        const sectionResults: Array<DiffSuggestion | null> = [];
+        const errors: string[] = [];
+        const concurrency = 3;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < targets.length) {
+            const idx = cursor;
+            cursor += 1;
+            const item = targets[idx];
+            try {
+              const secRes = await api.resumes.analyzeItem(
+                synced.resumeId,
+                {
+                  versionId: synced.versionId,
+                  moduleKey: item.moduleKey,
+                  itemId: item.itemId,
+                  analysisMode: mode,
+                  jdId: jdIdParam,
+                  targetJdText: jd?.contentMd,
+                  useExemplarRag,
+                },
+                newOpId('res-sec'),
+                modelConfig,
+              );
+              sectionResults.push(secRes.suggestion);
+            } catch (err) {
+              errors.push(err instanceof Error ? err.message : String(err));
+            }
+          }
+        };
+
+        const [globalOutcome] = await Promise.all([
+          globalPromise.catch((err) => {
+            errors.push(err instanceof Error ? err.message : String(err));
+            return null;
+          }),
+          Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, targets.length)) }, () => worker())),
+        ]);
+
+        const apiSuggestions = sectionResults.filter((s): s is DiffSuggestion => Boolean(s));
+        const kept = previous.filter((s) => s.status !== 'pending');
+        const keptIds = new Set(kept.map((s) => s.id));
+        const merged = [...kept, ...apiSuggestions.filter((s) => !keptIds.has(s.id))];
+
+        const globalSummary = Array.isArray(globalOutcome?.report?.summary)
+          ? globalOutcome.report.summary
+              .map((item) => (typeof item?.text === 'string' ? item.text.trim() : ''))
+              .filter(Boolean)
+          : [];
+        const modelLabel = globalOutcome?.model ? `（${globalOutcome.model}）` : '';
+        const nextNote =
+          apiSuggestions.length > 0
+            ? `使用模式${modelLabel} · 生成 ${apiSuggestions.length} 条字段级建议${
+                errors.length ? `（另有 ${errors.length} 块调用失败）` : ''
+              }`
+            : errors.length > 0
+              ? `使用模式调用失败：${errors[0]}`
+              : `使用模式${modelLabel} · 当前各模块字段表达良好，暂无必须修改项`;
+
+        const snapshot: VersionAnalysisSnapshot = {
+          versionId: synced.versionId,
+          analyzedJdId: jd?.id ?? '',
+          analyzedJdTitle: jd ? jd.title : '通用基准诊断',
+          analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          suggestions: merged,
+          analysisNote: nextNote,
+          engine: 'api',
+          globalSummary,
+        };
+        updateResumeById(synced.resumeId, (doc) => ({
+          ...doc,
+          analysisByVersion: { ...doc.analysisByVersion, [synced.versionId]: snapshot },
+        }));
+        await api.resumes
+          .updateVersion(synced.resumeId, synced.versionId, {
+            lastAnalysisReport: snapshot,
+            analysisMode: mode,
+            targetJdText: jd?.contentMd ?? '',
+            usedExemplarRag: useExemplarRag,
+          })
+          .catch(() => undefined);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '诊断请求失败';
+        updateResumeById(targetDoc.id, (doc) => ({
+          ...doc,
+          analysisByVersion: {
+            ...doc.analysisByVersion,
+            [currentVer.id]: {
+              ...(doc.analysisByVersion[currentVer.id] ?? {
+                versionId: currentVer.id,
+                analyzedJdId: jd?.id ?? '',
+                analyzedJdTitle: jd ? jd.title : '通用基准诊断',
+                analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+                suggestions: previous,
+              }),
+              analysisNote: `使用模式诊断异常：${msg}`,
+              engine: 'api',
+            },
+          },
+        }));
+      } finally {
+        setAnalyzing(false);
+      }
+    })();
   };
 
   const syncCollectionToBackend = (col: InterviewSkill) => {
     if (!backendLiveRef.current) return;
     void api.knowledge
-      .importSkills(
-        {
-          id: col.id,
-          name: col.name,
-          company: col.company,
-          jobRole: col.jobRole,
-          rawContentMd: col.rawExcerpt || col.posts.map((p) => p.contentMd).join('\n\n'),
-          posts: col.posts,
-          skillGenerated: col.skillGenerated,
-          skillUpdatedAt: col.skillUpdatedAt,
-          projectWeight: col.projectWeight,
-          baguWeight: col.baguWeight,
-          styleTone: col.styleTone,
-          followupRules: col.followupRules,
-          hotTopics: col.hotTopics,
-        },
-        newOpId('col'),
-      )
+      .updateSkill(col.id, {
+        id: col.id,
+        name: col.name,
+        company: col.company,
+        jobRole: col.jobRole,
+        rawContentMd: col.rawExcerpt || col.posts.map((p) => p.contentMd).join('\n\n'),
+        posts: col.posts,
+        skillGenerated: col.skillGenerated,
+        skillUpdatedAt: col.skillUpdatedAt,
+        projectWeight: col.projectWeight,
+        baguWeight: col.baguWeight,
+        styleTone: col.styleTone,
+        followupRules: col.followupRules,
+        hotTopics: col.hotTopics,
+      })
       .catch(() => undefined);
   };
 
@@ -668,71 +1088,115 @@ export function App() {
     const scanSuffix = scannedPageCount ? `；${scannedPageCount} 页仍待视觉模型转写，当前正文不含该页内容` : '';
 
     if (importModalState.target === '个人简历') {
-      const parsedModules = parseMarkdownToModules(md);
-      const initialSuggestions = analyzeLocally({
-        modules: parsedModules,
-        persona,
-        jd: activeJd,
-        exemplars,
-        analysisMode,
-        useExemplarRag,
-      });
-      // .md 校对确认后抽取为六模块结构化字段（解析失败整段落 extras，不静默丢内容）
-      appendVersion(
-        parsedModules,
-        '导入',
-        `多模态导入 ${fileName}，已抽取为六模块结构化字段${scanSuffix}`,
-        {
-          analyzedJdId: activeJd?.id ?? '',
-          analyzedJdTitle: activeJd ? activeJd.title : '通用基准诊断',
-          analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-          suggestions: initialSuggestions,
-        },
-      );
-      return;
-    }
-
-    if (importModalState.target === '新简历') {
-      const parsedModules = parseMarkdownToModules(md);
-      const docTitle = title?.trim() || fileName.replace(/\.[^.]+$/, '') || `新简历 ${resumes.length + 1}`;
-      const verId = `ver-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      const newVer: ResumeVersion = {
-        id: verId,
-        versionNo: 1,
-        label: 'v1 初始导入',
-        createdAt: '刚刚',
-        changeSummary: `多模态导入 ${fileName}${scanSuffix}`,
-        modules: parsedModules,
-        contentMd: renderResumeContentMd(parsedModules),
-      };
-      const initialSuggestions = analyzeLocally({
-        modules: parsedModules,
-        persona,
-        jd: activeJd,
-        exemplars,
-        analysisMode,
-        useExemplarRag,
-      });
-      const newDoc: ResumeDocument = {
-        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        title: docTitle,
-        createdAt: '刚刚',
-        updatedAt: '刚刚',
-        activeVersionId: verId,
-        versions: [newVer],
-        analysisByVersion: {
-          [verId]: {
-            versionId: verId,
+      const applyImportedVersion = (parsedModules: ResumeModules, extractSuffix = '') => {
+        const initialSuggestions = canUseApi('resume_analysis')
+          ? []
+          : analyzeLocally({
+              modules: parsedModules,
+              persona,
+              jd: activeJd,
+              exemplars,
+              analysisMode,
+              useExemplarRag,
+            });
+        appendVersion(
+          parsedModules,
+          '导入',
+          `多模态导入 ${fileName}，已抽取为六模块结构化字段${extractSuffix}${scanSuffix}`,
+          {
             analyzedJdId: activeJd?.id ?? '',
             analyzedJdTitle: activeJd ? activeJd.title : '通用基准诊断',
             analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
             suggestions: initialSuggestions,
+            analysisNote: canUseApi('resume_analysis')
+              ? '已导入新版本，点击「重新分析」调用真实模型生成字段级建议'
+              : undefined,
+            engine: canUseApi('resume_analysis') ? 'api' : 'demo',
           },
-        },
+        );
       };
-      setResumes((prev) => [...prev, newDoc]);
-      setActiveResumeId(newDoc.id);
-      setAssistantDraft(null);
+
+      if (canUseApi('resume_analysis')) {
+        void api.resumes
+          .extract(md, modelConfig)
+          .then((res) =>
+            applyImportedVersion(
+              res.modules,
+              res.fallbackToExtras ? '（抽取失败，已整段兜底落入附加信息待归类）' : '（LLM 抽取）',
+            ),
+          )
+          .catch(() => applyImportedVersion(parseMarkdownToModules(md), '（本地规则抽取）'));
+      } else {
+        applyImportedVersion(parseMarkdownToModules(md));
+      }
+      return;
+    }
+
+    if (importModalState.target === '新简历') {
+      const docTitle = title?.trim() || fileName.replace(/\.[^.]+$/, '') || `新简历 ${resumes.length + 1}`;
+      const createImportedDoc = (parsedModules: ResumeModules, extractSuffix = '') => {
+        const verId = `ver-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const newVer: ResumeVersion = {
+          id: verId,
+          versionNo: 1,
+          label: 'v1 初始导入',
+          createdAt: '刚刚',
+          changeSummary: `多模态导入 ${fileName}${extractSuffix}${scanSuffix}`,
+          modules: parsedModules,
+          contentMd: renderResumeContentMd(parsedModules),
+        };
+        const initialSuggestions = canUseApi('resume_analysis')
+          ? []
+          : analyzeLocally({
+              modules: parsedModules,
+              persona,
+              jd: activeJd,
+              exemplars,
+              analysisMode,
+              useExemplarRag,
+            });
+        const newDoc: ResumeDocument = {
+          id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          title: docTitle,
+          createdAt: '刚刚',
+          updatedAt: '刚刚',
+          activeVersionId: verId,
+          versions: [newVer],
+          analysisByVersion: {
+            [verId]: {
+              versionId: verId,
+              analyzedJdId: activeJd?.id ?? '',
+              analyzedJdTitle: activeJd ? activeJd.title : '通用基准诊断',
+              analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+              suggestions: initialSuggestions,
+              analysisNote: canUseApi('resume_analysis')
+                ? '已导入新简历，点击「重新分析」调用真实模型生成字段级建议'
+                : undefined,
+              engine: canUseApi('resume_analysis') ? 'api' : 'demo',
+            },
+          },
+        };
+        setResumes((prev) => [...prev, newDoc]);
+        setActiveResumeId(newDoc.id);
+        setAssistantDraft(null);
+        if (backendLiveRef.current) {
+          void ensureResumeOnServer(newDoc, verId);
+        }
+      };
+
+      if (canUseApi('resume_analysis')) {
+        void api.resumes
+          .extract(md, modelConfig)
+          .then((res) =>
+            createImportedDoc(
+              res.modules,
+              res.fallbackToExtras ? '（抽取失败，已整段兜底落入附加信息）' : '（LLM 抽取）',
+            ),
+          )
+          .catch(() => createImportedDoc(parseMarkdownToModules(md), '（本地规则抽取）'));
+      } else {
+        createImportedDoc(parseMarkdownToModules(md));
+      }
       return;
     }
 
@@ -942,6 +1406,7 @@ export function App() {
   };
 
   const handleResetClientId = () => {
+    syncedResumeIdsRef.current.clear();
     setClientId(resetClientId());
     clearOpLog();
     setAssetNote('已换发新的工作区 ID：历史错题仍按旧 ID 保留，后续写入按新 ID 归属');
@@ -951,6 +1416,7 @@ export function App() {
   const handleExportWorkspace = () => {
     const payload = {
       schema_version: 'offerspec-local-demo/v1',
+      ai_generated_notice: '本导出包包含由 OfferSpec AI 辅助生成的诊断建议、标准答案与批改内容，请核实后使用。',
       exported_at: new Date().toISOString(),
       client_id: clientId,
       api_keys_stored: hasStoredApiKeys(),
@@ -1030,11 +1496,62 @@ export function App() {
   const isStrictSessionActive =
     interviewRunning && interviewMode === 'strict' && interviewSession?.status === 'in_progress';
 
+  /** 中断未批改完的后端会话：并发补评缺失题目并 finalize 定稿 */
+  const handleResumeEvaluation = (sessionId: string) => {
+    if (!backendLiveRef.current || resumingEval) return;
+    setResumingEval(true);
+    void (async () => {
+      try {
+        const current = await api.evaluations.get(sessionId);
+        const missing = current.questions.filter((q) => !q.evalResult);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < missing.length) {
+            const idx = cursor;
+            cursor += 1;
+            const q = missing[idx];
+            await api.evaluations.evaluateQuestion(
+              sessionId,
+              q.id,
+              newOpId(`eval-resume-${q.seqIndex}`),
+              modelConfig,
+            );
+          }
+        };
+        if (missing.length > 0) {
+          await Promise.all(Array.from({ length: Math.min(3, missing.length) }, () => worker()));
+        }
+        await api.evaluations.finalize(sessionId, newOpId('eval-resume-fin'));
+        const refreshed = await api.evaluations.get(sessionId);
+        const nextRec: InterviewRecord = {
+          session: {
+            ...refreshed.session,
+            sourceMode: refreshed.session.sourceMode ?? 'skill_project',
+            backedByServer: true,
+          },
+          questions: refreshed.questions,
+          savedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+        };
+        setInterviewRecords((prev) =>
+          prev.map((r) => (r.session.id === sessionId ? nextRec : r)),
+        );
+        if (interviewSession?.id === sessionId) {
+          setInterviewSession(nextRec.session);
+          setInterviewQuestions(nextRec.questions);
+        }
+      } catch {
+        // 保留现状供下次继续补评
+      } finally {
+        setResumingEval(false);
+      }
+    })();
+  };
+
   const handleCopilotSend = (text: string) => {
     const isStrictLocked = isStrictSessionActive;
     const userMsg: CopilotMessage = { id: `u-${Date.now()}`, role: 'user', content: text };
 
-    if (backendLiveRef.current) {
+    if (backendLiveRef.current && (canUseApi('copilot') || isStrictLocked)) {
       const assistantId = `a-${Date.now()}`;
       setCopilotMessages((prev) => [...prev, userMsg, { id: assistantId, role: 'assistant', content: '' }]);
       void streamCopilot(
@@ -1169,6 +1686,7 @@ export function App() {
         onResetClientId={handleResetClientId}
         onExportWorkspace={handleExportWorkspace}
         onOpenModelConfig={() => setModelModalOpen(true)}
+        runMode={runMode}
       />
 
       <div className="body-grid is-copilot-floating">
@@ -1261,6 +1779,9 @@ export function App() {
               onDeleteJd={handleDeleteJd}
               assetNote={assetNote}
               onOpenImportAsset={(assetType) => setImportModalState({ open: true, target: assetType })}
+              backendLive={backendInfo.live}
+              canUseSkillApi={canUseApi('resume_analysis')}
+              modelConfig={modelConfig}
             />
           ) : null}
 
@@ -1284,6 +1805,14 @@ export function App() {
               }
               launchPreset={launchPreset}
               onOpenKnowledge={() => setActiveTab('knowledge')}
+              backendLive={backendInfo.live}
+              useInterviewerApi={canUseApi('interviewer')}
+              useEvaluatorApi={canUseApi('evaluator')}
+              modelConfig={modelConfig}
+              ensureResumeVersionOnServer={async (verId) => {
+                const synced = await ensureResumeOnServer(activeResume, verId);
+                return synced ? synced.versionId : verId;
+              }}
               onFinishInterview={(record) => {
                 setInterviewSession(record.session);
                 setInterviewQuestions(record.questions);
@@ -1304,11 +1833,15 @@ export function App() {
               activeRecordId={activeRecordId}
               onSelectRecord={setActiveRecordId}
               onDeleteRecord={(sessionId) => {
+                const target = interviewRecords.find((r) => r.session.id === sessionId);
                 setInterviewRecords((prev) => {
                   const next = prev.filter((r) => r.session.id !== sessionId);
                   if (activeRecordId === sessionId) setActiveRecordId(next[0]?.session.id ?? '');
                   return next;
                 });
+                if (backendLiveRef.current && target?.session.backedByServer) {
+                  void api.interviews.remove(sessionId).catch(() => undefined);
+                }
               }}
               questions={interviewQuestions}
               baguChunks={baguChunks}
@@ -1319,6 +1852,8 @@ export function App() {
                 openCopilotPinned();
                 handleCopilotSend(`请针对这道复盘题再讲透底层原理：${title}`);
               }}
+              onResumeEvaluation={handleResumeEvaluation}
+              resumingEvaluation={resumingEval}
             />
           ) : null}
 
@@ -1412,6 +1947,10 @@ export function App() {
         defaultFileName={importSample.fileName}
         defaultJobRole={persona.targetRole || 'AI Agent 开发'}
         needsJobRole={importModalState.target !== '个人简历' && importModalState.target !== '新简历'}
+        backendLive={backendInfo.live}
+        canUseVisionApi={canUseApi('vision_ocr')}
+        modelConfig={modelConfig}
+        onOpenModelConfig={() => setModelModalOpen(true)}
         onConfirm={handleConfirmImport}
         onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
       />

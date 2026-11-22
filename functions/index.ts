@@ -24,6 +24,7 @@ import {
   deleteBagu,
   deleteExemplar,
   deleteSkill,
+  distillSkill,
   getBagu,
   importBagu,
   importExemplars,
@@ -32,6 +33,7 @@ import {
   listSkills,
   searchBagu,
   toggleExemplar,
+  updateSkill,
 } from './handlers/knowledge.ts';
 import { createTargetJd, deleteTargetJd, listTargetJds, updateTargetJd } from './handlers/target_jds.ts';
 import {
@@ -39,11 +41,16 @@ import {
   analyzeResumeSection,
   createResume,
   createResumeVersion,
+  deleteResume,
+  extractResumeModules,
   getResume,
   listResumes,
+  renameResume,
+  updateResumeVersion,
 } from './handlers/resumes.ts';
 import {
   createInterview,
+  deleteInterview,
   getInterview,
   getInterviewQuestionAnalysis,
   listInterviews,
@@ -63,6 +70,8 @@ import {
   updateMistakeMastery,
 } from './handlers/mistakes.ts';
 import { chatCopilot } from './handlers/copilot.ts';
+import { uploadStorage } from './handlers/storage.ts';
+import { parseVisionOcr } from './handlers/parse.ts';
 
 interface RouteDef {
   method: ApiRequest['method'];
@@ -98,6 +107,8 @@ const ROUTES: RouteDef[] = [
   { method: 'DELETE', pattern: '/knowledge/exemplars/:id', handler: deleteExemplar, requireClientId: true, note: '软删除私有模范简历切片' },
   { method: 'GET', pattern: '/knowledge/skills', handler: listSkills, requireClientId: true, note: '大厂面经 Skill 策略' },
   { method: 'POST', pattern: '/knowledge/skills', handler: createSkill, requireClientId: true, note: '面经 Skill 引入' },
+  { method: 'PUT', pattern: '/knowledge/skills/:id', handler: updateSkill, requireClientId: true, note: '更新面经 Skill 策略' },
+  { method: 'POST', pattern: '/knowledge/skills/distill', handler: distillSkill, requireClientId: true, note: 'LLM 从面经原文提炼策略卡片 JSON' },
   { method: 'DELETE', pattern: '/knowledge/skills/:id', handler: deleteSkill, requireClientId: true, note: '软删除私有面经 Skill' },
 
   { method: 'GET', pattern: '/target_jds', handler: listTargetJds, requireClientId: true, note: '目标 JD 列表' },
@@ -107,14 +118,19 @@ const ROUTES: RouteDef[] = [
 
   { method: 'GET', pattern: '/resumes', handler: listResumes, requireClientId: true, note: '简历列表' },
   { method: 'POST', pattern: '/resumes', handler: createResume, requireClientId: true, note: '创建简历与 v1 版本' },
+  { method: 'POST', pattern: '/resumes/extract', handler: extractResumeModules, requireClientId: true, note: '简历 Markdown 抽取六模块结构化字段（含兜底）' },
   { method: 'GET', pattern: '/resumes/:id', handler: getResume, requireClientId: true, note: '简历详情与历史版本链' },
+  { method: 'PATCH', pattern: '/resumes/:id', handler: renameResume, requireClientId: true, note: '重命名简历' },
+  { method: 'DELETE', pattern: '/resumes/:id', handler: deleteResume, requireClientId: true, note: '软删除简历' },
   { method: 'POST', pattern: '/resumes/:id/versions', handler: createResumeVersion, requireClientId: true, note: '生成新简历版本快照' },
+  { method: 'PATCH', pattern: '/resumes/:id/versions/:vid', handler: updateResumeVersion, requireClientId: true, note: '同步当前版本编辑与分析快照' },
   { method: 'POST', pattern: '/resumes/:id/analyze/global', handler: analyzeResumeGlobal, requireClientId: true, note: '简历 Stage 1 宏观诊断' },
   { method: 'POST', pattern: '/resumes/:id/analyze/section', handler: analyzeResumeSection, requireClientId: true, note: '简历 Stage 2 单块并发诊断' },
 
   { method: 'GET', pattern: '/interviews', handler: listInterviews, requireClientId: true, note: '历史面试列表' },
   { method: 'POST', pattern: '/interviews', handler: createInterview, requireClientId: true, note: '创建面试会话与题位槽' },
   { method: 'GET', pattern: '/interviews/:sid', handler: getInterview, requireClientId: true, note: '面试详情与断点恢复' },
+  { method: 'DELETE', pattern: '/interviews/:sid', handler: deleteInterview, requireClientId: true, note: '软删除历史面试记录' },
   { method: 'POST', pattern: '/interviews/:sid/questions/:qid/prepare', handler: prepareInterviewQuestion, requireClientId: true, note: '逐题出题与八股绑定' },
   { method: 'POST', pattern: '/interviews/:sid/answer', handler: submitInterviewAnswer, requireClientId: true, note: '提交回答与代码级硬熔断' },
   { method: 'POST', pattern: '/interviews/:sid/skip', handler: skipInterviewQuestion, requireClientId: true, note: '练习模式跳题（实战 403）' },
@@ -130,6 +146,9 @@ const ROUTES: RouteDef[] = [
   { method: 'DELETE', pattern: '/mistakes/:id', handler: deleteMistake, requireClientId: true, note: '软删除错题' },
 
   { method: 'POST', pattern: '/copilot/chat', handler: chatCopilot, requireClientId: true, note: '常驻助手 SSE 与实战防作弊网关' },
+
+  { method: 'POST', pattern: '/storage/upload', handler: uploadStorage, requireClientId: true, note: '原始文件与扫描页图上传（op_id 幂等）' },
+  { method: 'POST', pattern: '/parse/vision-ocr', handler: parseVisionOcr, requireClientId: true, note: '按 storage_keys[] 调用视觉模型转 Markdown（≤5 页）' },
 ];
 
 const COMPILED = ROUTES.map((route) => ({
@@ -155,11 +174,14 @@ export function createDispatcher(services: Services): Dispatcher {
         const found = pickRoute(request.method, request.path, request.query);
         route = found.route;
         clientId = route.requireClientId ? requireClientId(headers) : readClientIdOrPublic(headers);
+        const rawForwarded = headers['x-forwarded-for'] ?? '';
+        const clientIp = rawForwarded.split(',')[0]?.trim() || headers['x-real-ip'] || 'local';
+        const rateLimitKey = `${clientIp}:${clientId || 'anon'}`;
         const ctx: HandlerCtx = {
           req: { ...request, headers, params: found.params },
           clientId,
           services,
-          llm: services.llm.create(decodeClientConfig(headers['x-llm-config'])),
+          llm: services.llm.create(decodeClientConfig(headers['x-llm-config']), rateLimitKey),
           interviewMode: requireMode(headers),
         };
         const out = await route.handler(ctx);

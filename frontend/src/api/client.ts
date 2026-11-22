@@ -1,10 +1,16 @@
 import { getOrCreateClientId } from '../stores/workspace';
 import {
   BaguChunk,
+  DiffSuggestion,
   ExemplarChunk,
+  InterviewQuestionItem,
+  InterviewSession,
   InterviewSkill,
   ModelConfigMap,
   ModelStageKey,
+  PracticeFlag,
+  QuestionEvalResult,
+  ResumeModules,
   TargetJd,
   UserPersona,
 } from '../types';
@@ -69,24 +75,49 @@ function encodeLlmConfig(config: ModelConfigMap | null, stage?: ModelStageKey): 
   }
 }
 
-/** 站点探测：后端未部署时前端整体回落本地演示模式，不阻断任何交互 */
-let backendProbe: Promise<boolean> | null = null;
+export interface BackendProbeInfo {
+  live: boolean;
+  llmMode: 'stub' | 'real';
+}
+
+/** 站点探测：同时识别后端存活与服务端 LLM 模式，便于前端区分「使用模式」与「展示模式」 */
+let backendInfoProbe: Promise<BackendProbeInfo> | null = null;
+
+export function probeBackendInfo(): Promise<BackendProbeInfo> {
+  if (!backendInfoProbe) {
+    backendInfoProbe = fetch(`${API_BASE}/health`)
+      .then(async (res) => {
+        if (!res.ok) return { live: false, llmMode: 'stub' as const };
+        const data = (await res.json().catch(() => ({}))) as { llmMode?: string };
+        return {
+          live: true,
+          llmMode: data.llmMode === 'real' ? ('real' as const) : ('stub' as const),
+        };
+      })
+      .catch(() => ({ live: false, llmMode: 'stub' as const }));
+  }
+  return backendInfoProbe;
+}
 
 export function probeBackend(): Promise<boolean> {
-  if (!backendProbe) {
-    backendProbe = fetch(`${API_BASE}/health`)
-      .then((res) => res.ok)
-      .catch(() => false);
-  }
-  return backendProbe;
+  return probeBackendInfo().then((info) => info.live);
 }
 
 export function resetBackendProbe(): void {
-  backendProbe = null;
+  backendInfoProbe = null;
 }
 
 export function isBackendLive(): Promise<boolean> {
   return probeBackend();
+}
+
+/** 判断指定阶段在前端是否已配置可用于真实 API 调用的凭据 */
+export function hasStageApiConfigured(config: ModelConfigMap, stage: ModelStageKey = 'default'): boolean {
+  const slot = stage !== 'default' && config[stage]?.enabledOverride ? config[stage] : config.default;
+  const baseUrl = (slot?.baseUrl || config.default?.baseUrl || '').trim();
+  const model = (slot?.model || config.default?.model || '').trim();
+  const apiKey = (slot?.apiKey || config.default?.apiKey || '').trim();
+  return Boolean(baseUrl && model && apiKey);
 }
 
 function clientHeaders(): Record<string, string> {
@@ -312,6 +343,31 @@ export const api = {
     },
     importSkills: (payload: unknown, opId: string) =>
       requestJson<{ item: InterviewSkill }>('/knowledge/skills', { method: 'POST', body: payload, opId }),
+    updateSkill: (id: string, payload: unknown) =>
+      requestJson<{ item: InterviewSkill; updated: boolean }>(`/knowledge/skills/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: payload,
+      }),
+    distillSkill: (
+      payload: { name: string; company: string; jobRole: string; postsMd: string },
+      modelConfig: ModelConfigMap,
+    ) =>
+      requestJson<{
+        skill: {
+          projectWeight: number;
+          baguWeight: number;
+          styleTone: string;
+          followupRules: string[];
+          hotTopics: string[];
+        };
+        engine: 'stub' | 'openai_compatible';
+        model: string;
+      }>('/knowledge/skills/distill', {
+        method: 'POST',
+        body: payload,
+        modelConfig,
+        stage: 'resume_analysis',
+      }),
     deleteSkill: (id: string) =>
       requestJson<{ deleted: boolean }>(`/knowledge/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
@@ -329,26 +385,186 @@ export const api = {
       requestJson<{ deleted: boolean }>(`/target_jds/${encodeURIComponent(id)}`, { method: 'DELETE', opId }),
   },
   resumes: {
-    list: () => requestJson<ListEnvelope<unknown>>('/resumes'),
-    create: (payload: unknown, opId: string) =>
-      requestJson<unknown>('/resumes', { method: 'POST', body: payload, opId }),
-    get: (resumeId: string) => requestJson<unknown>(`/resumes/${encodeURIComponent(resumeId)}`),
-    createVersion: (resumeId: string, payload: unknown, opId: string) =>
-      requestJson<unknown>(`/resumes/${encodeURIComponent(resumeId)}/versions`, {
+    list: () =>
+      requestJson<
+        ListEnvelope<{
+          id: string;
+          title: string;
+          currentVersionId: string | null;
+          sourceStorageKey: string | null;
+          createdAt: string;
+        }>
+      >('/resumes'),
+    create: (
+      payload: {
+        title: string;
+        modules: ResumeModules;
+        changeSummary?: string;
+        source_storage_key?: string | null;
+      },
+      opId: string,
+    ) =>
+      requestJson<{
+        resume: { id: string; title: string; current_version_id: string | null; created_at: string };
+        version: {
+          id: string;
+          resumeId: string;
+          versionNo: number;
+          label: string;
+          contentMd: string;
+          modules: ResumeModules;
+          changeSummary: string;
+          lastAnalysisReport?: unknown;
+          createdAt: string;
+        };
+        replayed: boolean;
+      }>('/resumes', { method: 'POST', body: payload, opId }),
+    get: (resumeId: string) =>
+      requestJson<{
+        resume: { id: string; title: string; currentVersionId: string | null; createdAt: string };
+        versions: Array<{
+          id: string;
+          resumeId: string;
+          versionNo: number;
+          label: string;
+          contentMd: string;
+          modules: ResumeModules;
+          changeSummary: string;
+          lastAnalysisReport?: unknown;
+          createdAt: string;
+        }>;
+      }>(`/resumes/${encodeURIComponent(resumeId)}`),
+    rename: (resumeId: string, title: string) =>
+      requestJson<{ resume: { id: string; title: string } }>(`/resumes/${encodeURIComponent(resumeId)}`, {
+        method: 'PATCH',
+        body: { title },
+      }),
+    remove: (resumeId: string) =>
+      requestJson<{ deleted: boolean; id: string }>(`/resumes/${encodeURIComponent(resumeId)}`, {
+        method: 'DELETE',
+      }),
+    extract: (markdown: string, modelConfig: ModelConfigMap) =>
+      requestJson<{
+        modules: ResumeModules;
+        contentMd: string;
+        fallbackToExtras: boolean;
+        issues: Array<{ path: string; message: string }>;
+        engine: 'stub' | 'openai_compatible';
+        model: string;
+      }>('/resumes/extract', {
+        method: 'POST',
+        body: { markdown },
+        modelConfig,
+        stage: 'resume_analysis',
+      }),
+    createVersion: (
+      resumeId: string,
+      payload: {
+        modules: ResumeModules;
+        changeSummary?: string;
+        parentVersionId?: string | null;
+        analysisMode?: string;
+        targetJdText?: string;
+        usedExemplarRag?: boolean;
+        report?: unknown;
+      },
+      opId: string,
+    ) =>
+      requestJson<{
+        version: {
+          id: string;
+          resumeId: string;
+          versionNo: number;
+          label: string;
+          contentMd: string;
+          modules: ResumeModules;
+          changeSummary: string;
+          lastAnalysisReport?: unknown;
+          createdAt: string;
+        };
+        replayed: boolean;
+      }>(`/resumes/${encodeURIComponent(resumeId)}/versions`, {
         method: 'POST',
         body: payload,
         opId,
       }),
-    analyzeGlobal: (resumeId: string, payload: unknown, opId: string, modelConfig: ModelConfigMap) =>
-      requestJson<unknown>(`/resumes/${encodeURIComponent(resumeId)}/analyze/global`, {
+    updateVersion: (
+      resumeId: string,
+      versionId: string,
+      payload: {
+        modules?: ResumeModules;
+        lastAnalysisReport?: unknown;
+        analysisMode?: string;
+        targetJdText?: string;
+        usedExemplarRag?: boolean;
+      },
+    ) =>
+      requestJson<{
+        version: {
+          id: string;
+          resumeId: string;
+          versionNo: number;
+          contentMd: string;
+          modules: ResumeModules;
+          lastAnalysisReport?: unknown;
+        };
+      }>(`/resumes/${encodeURIComponent(resumeId)}/versions/${encodeURIComponent(versionId)}`, {
+        method: 'PATCH',
+        body: payload,
+      }),
+    analyzeGlobal: (
+      resumeId: string,
+      payload: {
+        versionId: string;
+        analysisMode: 'general' | 'jd_targeted';
+        jdId?: string | null;
+        targetJdText?: string;
+      },
+      opId: string,
+      modelConfig: ModelConfigMap,
+    ) =>
+      requestJson<{
+        versionId: string;
+        mode: 'general' | 'jd_targeted';
+        engine: 'stub' | 'openai_compatible';
+        model: string;
+        report: {
+          overallScore?: number;
+          summary?: Array<{ moduleKey?: string; text?: string }>;
+          strengths?: string[];
+          gaps?: string[];
+          rawText?: string;
+        };
+      }>(`/resumes/${encodeURIComponent(resumeId)}/analyze/global`, {
         method: 'POST',
         body: payload,
         opId,
         modelConfig,
         stage: 'resume_analysis',
       }),
-    analyzeItem: (resumeId: string, payload: unknown, opId: string, modelConfig: ModelConfigMap) =>
-      requestJson<unknown>(`/resumes/${encodeURIComponent(resumeId)}/analyze/section`, {
+    analyzeItem: (
+      resumeId: string,
+      payload: {
+        versionId: string;
+        moduleKey: string;
+        itemId: string;
+        analysisMode: 'general' | 'jd_targeted';
+        jdId?: string | null;
+        targetJdText?: string;
+        useExemplarRag: boolean;
+      },
+      opId: string,
+      modelConfig: ModelConfigMap,
+    ) =>
+      requestJson<{
+        moduleKey: string;
+        moduleLabel: string;
+        itemId: string;
+        itemTitle: string;
+        engine: 'stub' | 'openai_compatible';
+        model: string;
+        suggestion: DiffSuggestion | null;
+      }>(`/resumes/${encodeURIComponent(resumeId)}/analyze/section`, {
         method: 'POST',
         body: payload,
         opId,
@@ -357,11 +573,46 @@ export const api = {
       }),
   },
   interviews: {
-    create: (payload: unknown, opId: string) =>
-      requestJson<unknown>('/interviews', { method: 'POST', body: payload, opId }),
-    get: (sid: string) => requestJson<unknown>(`/interviews/${encodeURIComponent(sid)}`),
+    list: () => requestJson<ListEnvelope<InterviewSession>>('/interviews'),
+    create: (
+      payload: {
+        resumeVersionId: string;
+        jdId?: string | null;
+        targetJdText?: string;
+        skillIds?: string[];
+        sourceMode?: 'skill_project' | 'original_questions';
+        originalQuestions?: string[];
+        collectionName?: string;
+        mode: 'strict' | 'practice';
+        analysisMode?: 'general' | 'jd_targeted';
+        jobRole?: string;
+        questionCount: number;
+        followupLimit: number;
+      },
+      opId: string,
+    ) =>
+      requestJson<{
+        session: InterviewSession;
+        questions: InterviewQuestionItem[];
+        op_id: string;
+        replayed: boolean;
+      }>('/interviews', { method: 'POST', body: payload, opId }),
+    get: (sid: string) =>
+      requestJson<{
+        session: InterviewSession;
+        questions: InterviewQuestionItem[];
+      }>(`/interviews/${encodeURIComponent(sid)}`),
+    remove: (sid: string) =>
+      requestJson<{ deleted: boolean; id: string }>(`/interviews/${encodeURIComponent(sid)}`, {
+        method: 'DELETE',
+      }),
     prepare: (sid: string, qid: string, opId: string, modelConfig: ModelConfigMap, mode?: 'strict' | 'practice') =>
-      requestJson<unknown>(`/interviews/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}/prepare`, {
+      requestJson<{
+        question: InterviewQuestionItem;
+        engine?: string;
+        op_id?: string;
+        replayed?: boolean;
+      }>(`/interviews/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}/prepare`, {
         method: 'POST',
         body: {},
         opId,
@@ -377,7 +628,16 @@ export const api = {
       modelConfig: ModelConfigMap,
       mode?: 'strict' | 'practice',
     ) =>
-      requestJson<unknown>(`/interviews/${encodeURIComponent(sid)}/answer`, {
+      requestJson<{
+        action: 'FOLLOW_UP' | 'NEXT_QUESTION' | 'COMPLETED';
+        fuseHit: boolean;
+        followupText?: string;
+        followupRound?: number;
+        nextQuestionId?: string | null;
+        question: InterviewQuestionItem;
+        op_id: string;
+        replayed?: boolean;
+      }>(`/interviews/${encodeURIComponent(sid)}/answer`, {
         method: 'POST',
         body: { question_id: qid, content },
         opId,
@@ -386,20 +646,40 @@ export const api = {
         interviewMode: mode,
       }),
     skip: (sid: string, qid: string, opId: string, mode?: 'strict' | 'practice') =>
-      requestJson<unknown>(`/interviews/${encodeURIComponent(sid)}/skip`, {
+      requestJson<{
+        action?: 'NEXT_QUESTION' | 'COMPLETED';
+        nextQuestionId?: string | null;
+        question: InterviewQuestionItem;
+      }>(`/interviews/${encodeURIComponent(sid)}/skip`, {
         method: 'POST',
         body: { question_id: qid },
         opId,
         interviewMode: mode,
       }),
     viewAnalysis: (sid: string, qid: string, mode?: 'strict' | 'practice') =>
-      requestJson<unknown>(`/interviews/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}/analysis`, {
+      requestJson<{
+        questionId: string;
+        practiceFlags: PracticeFlag[];
+        baguChunk: {
+          id: string;
+          title: string;
+          category: string;
+          contentMd: string;
+          sourceDoc: string | null;
+        } | null;
+      }>(`/interviews/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}/analysis`, {
         interviewMode: mode,
       }),
   },
   evaluations: {
     evaluateQuestion: (sid: string, qid: string, opId: string, modelConfig: ModelConfigMap) =>
-      requestJson<unknown>(`/evaluations/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}`, {
+      requestJson<{
+        questionId: string;
+        evalResult: QuestionEvalResult;
+        engine?: string;
+        op_id: string;
+        replayed?: boolean;
+      }>(`/evaluations/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}`, {
         method: 'POST',
         body: {},
         opId,
@@ -407,12 +687,30 @@ export const api = {
         stage: 'evaluator',
       }),
     finalize: (sid: string, opId: string) =>
-      requestJson<unknown>(`/evaluations/${encodeURIComponent(sid)}/finalize`, {
+      requestJson<
+        | {
+            status: 'partial';
+            sessionId: string;
+            missing_question_ids: string[];
+          }
+        | {
+            status: 'ok';
+            sessionId: string;
+            overallScore: number;
+            rawScore: number;
+            maxScore: number;
+            recommendedMistakeIds: string[];
+          }
+      >(`/evaluations/${encodeURIComponent(sid)}/finalize`, {
         method: 'POST',
         body: {},
         opId,
       }),
-    get: (sid: string) => requestJson<unknown>(`/evaluations/${encodeURIComponent(sid)}`),
+    get: (sid: string) =>
+      requestJson<{
+        session: InterviewSession;
+        questions: InterviewQuestionItem[];
+      }>(`/evaluations/${encodeURIComponent(sid)}`),
   },
   mistakes: {
     list: () => requestJson<ListEnvelope<unknown>>('/mistakes'),

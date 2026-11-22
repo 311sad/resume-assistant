@@ -364,6 +364,27 @@ body,
   padding-inline: 0;
 }
 
+.mode-status-btn {
+  gap: 6px;
+}
+
+.mode-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  flex: none;
+}
+
+.mode-status-btn.is-usage .mode-status-dot {
+  background: var(--color-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 20%, transparent);
+}
+
+.mode-status-btn.is-demo .mode-status-dot {
+  background: var(--color-accent-2);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent-2) 20%, transparent);
+}
+
 .popover-panel {
   position: absolute;
   top: calc(100% + 10px);

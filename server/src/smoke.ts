@@ -504,5 +504,61 @@ check('他人目标 JD 不可见', otherJds.json.total === 0, { total: otherJds.
 const otherCopilot = await sse('向量检索怎么加 rerank？', { clientId: otherClient });
 check('他人的 strict 会话不会锁住我的助手', otherCopilot.status === 200, otherCopilot.status);
 
+/* ------------------------------------------- 9. 新增闭环端点与视觉 OCR 隔离 */
+const renameRes = await call('PATCH', `/resumes/${resumeId}`, { body: { title: 'AI Agent 精修版' } });
+check('简历重命名 200 且标题生效', renameRes.status === 200 && renameRes.json.resume?.title === 'AI Agent 精修版', renameRes.json);
+const syncVer = await call('PATCH', `/resumes/${resumeId}/versions/${v2Id}`, {
+  body: { lastAnalysisReport: { versionId: v2Id, analyzedJdId: '', analyzedJdTitle: '通用', analyzedAt: 'now', suggestions: [] } },
+});
+check('同步版本分析快照 200', syncVer.status === 200 && syncVer.json.version?.id === v2Id, syncVer.json?.version?.id);
+const extractRes = await call('POST', '/resumes/extract', { body: { markdown: '# 测试\n熟悉 RAG 与 Agent' } });
+check('简历 Markdown 抽取接口返回有效六模块结构', extractRes.status === 200 && Array.isArray(extractRes.json.modules?.modules), extractRes.status);
+
+const skillUpsert = await call('PUT', '/knowledge/skills/skill-smoke-1', {
+  body: { name: '字节面经集', company: '字节跳动', jobRole: 'AI Agent 开发', rawContentMd: '考察 RAG 与工具调用' },
+});
+check('PUT /knowledge/skills/:id 写入/更新成功', skillUpsert.status === 200 && skillUpsert.json.updated === true, skillUpsert.json);
+const skillDistill = await call('POST', '/knowledge/skills/distill', {
+  body: { name: '字节面经集', company: '字节跳动', jobRole: 'AI Agent 开发', postsMd: '一面问了 Hybrid RAG 和状态机恢复' },
+});
+check(
+  'POST /knowledge/skills/distill 返回结构化策略卡片',
+  skillDistill.status === 200 && typeof skillDistill.json.skill?.projectWeight === 'number',
+  skillDistill.json?.skill,
+);
+
+const uploadForm = new FormData();
+uploadForm.append('file', new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' }), 'page1.jpg');
+uploadForm.append('op_id', 'smoke-up-1');
+const upRes = await fetch(`${BASE}/storage/upload`, {
+  method: 'POST',
+  headers: { 'X-Client-ID': clientId, 'X-Op-ID': 'smoke-up-1' },
+  body: uploadForm,
+});
+const upJson = (await upRes.json()) as { storage_key?: string };
+check('POST /storage/upload 上传成功返回 storage_key', upRes.status === 201 && Boolean(upJson.storage_key), upJson);
+if (upJson.storage_key) {
+  const ocrOk = await call('POST', '/parse/vision-ocr', {
+    body: { storage_keys: [upJson.storage_key], file_name: 'page1.jpg' },
+    headers: { 'op-id': 'smoke-ocr-1' },
+  });
+  check('POST /parse/vision-ocr 返回转写 Markdown', ocrOk.status === 200 && typeof ocrOk.json.markdown === 'string' && ocrOk.json.markdown.length > 0, ocrOk.json);
+  const ocrCross = await call('POST', '/parse/vision-ocr', {
+    body: { storage_keys: [upJson.storage_key], file_name: 'page1.jpg' },
+    clientId: otherClient,
+    headers: { 'op-id': 'smoke-ocr-cross' },
+  });
+  check('跨工作区视觉 OCR 读取他人 storage_key → 404', ocrCross.status === 404 && ocrCross.json.error?.code === 'NOT_FOUND', ocrCross.json);
+}
+const ocrOver = await call('POST', '/parse/vision-ocr', {
+  body: { storage_keys: ['k1', 'k2', 'k3', 'k4', 'k5', 'k6'] },
+});
+check('视觉 OCR 超过 5 页 → 400 VALIDATION_FAILED', ocrOver.status === 400 && ocrOver.json.error?.code === 'VALIDATION_FAILED', ocrOver.json);
+
+const delPractice = await call('DELETE', `/interviews/${psid}`);
+check('软删除练习面试会话成功', delPractice.status === 200 && delPractice.json.deleted === true, delPractice.json);
+const delResume = await call('DELETE', `/resumes/${resumeId}`);
+check('软删除简历成功', delResume.status === 200 && delResume.json.deleted === true, delResume.json);
+
 console.log(failures === 0 ? '[smoke] 全部通过' : `[smoke] ${failures} 项未通过`);
 process.exit(failures === 0 ? 0 : 1);

@@ -25,6 +25,14 @@ async function* chunkToSse(text: string): AsyncIterable<string> {
   yield 'data: [DONE]\n\n';
 }
 
+async function* wrapDeltaStreamToSse(deltas: AsyncIterable<string>): AsyncIterable<string> {
+  for await (const delta of deltas) {
+    if (!delta) continue;
+    yield `data: ${JSON.stringify({ delta })}\n\n`;
+  }
+  yield 'data: [DONE]\n\n';
+}
+
 export async function chatCopilot(ctx: HandlerCtx): Promise<ApiResponse> {
   const body = readBodyObject(ctx.req.body);
   const message = requireString(body.message ?? body.question, 'message');
@@ -42,13 +50,13 @@ export async function chatCopilot(ctx: HandlerCtx): Promise<ApiResponse> {
     );
   }
 
-  let replyText: string;
+  let stream: AsyncIterable<string>;
   if (isGuide) {
-    replyText = GUIDE_REPLY;
+    stream = chunkToSse(GUIDE_REPLY);
   } else {
     const persona = await ctx.services.personas.get(ctx.clientId);
     const contextText = typeof body.context === 'string' ? body.context : JSON.stringify(body.context ?? {});
-    const llmRes = await ctx.llm.chat({
+    const deltaStream = ctx.llm.chatStream({
       stage: 'copilot',
       messages: buildCopilotPrompt(
         {
@@ -60,7 +68,7 @@ export async function chatCopilot(ctx: HandlerCtx): Promise<ApiResponse> {
       ),
       meta: { kind: 'copilot', message, persona, context: body.context },
     });
-    replyText = llmRes.text;
+    stream = wrapDeltaStreamToSse(deltaStream);
   }
 
   return {
@@ -71,6 +79,6 @@ export async function chatCopilot(ctx: HandlerCtx): Promise<ApiResponse> {
       connection: 'keep-alive',
     },
     body: null,
-    stream: chunkToSse(replyText),
+    stream,
   };
 }
