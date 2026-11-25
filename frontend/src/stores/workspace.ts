@@ -107,6 +107,38 @@ export function clearModelLibraryKeys(): void {
   }
 }
 
+/* ------------------------------------------------ 数据面：示例记录 / 我的使用记录 */
+
+export type WorkspaceDataMode = 'demo' | 'usage';
+
+const DATA_MODE_KEY = 'offerspec_data_mode_v1';
+
+/** 示例分区身份：示例模式下的写操作全部落到这里，永不覆盖用户本机真实数据 */
+export const DEMO_DATA_CLIENT_ID = 'demo-example';
+
+/** demo 为默认落地状态：首次访问看到内置示例记录 */
+export function readDataMode(): WorkspaceDataMode {
+  return readItem(DATA_MODE_KEY) === 'usage' ? 'usage' : 'demo';
+}
+
+export function writeDataMode(mode: WorkspaceDataMode): void {
+  writeItem(DATA_MODE_KEY, mode);
+}
+
+let activeDataClientId: string | null = null;
+
+/** 本地持久化与服务端请求实际使用的数据分区身份 */
+export function getActiveDataClientId(): string {
+  if (activeDataClientId === null) {
+    activeDataClientId = readDataMode() === 'demo' ? DEMO_DATA_CLIENT_ID : getOrCreateClientId();
+  }
+  return activeDataClientId;
+}
+
+export function setActiveDataClientId(value: string): void {
+  activeDataClientId = value;
+}
+
 /* ------------------------------------------------------------------ 写幂等 */
 
 const OP_LOG_KEY = 'offerspec_op_log_v1';
@@ -170,4 +202,8 @@ export function writeWorkspaceJson(clientId: string, namespace: string, value: u
   } catch {
     // 空间超限时静默忽略，不阻断页面交互
   }
+}
+
+export function removeWorkspaceNamespace(clientId: string, namespace: string): void {
+  removeItem(`offerspec_${namespace}_v1:${clientId}`);
 }

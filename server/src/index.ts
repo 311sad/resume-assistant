@@ -4,7 +4,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createDispatcher } from '../../functions/index.ts';
+import { createDispatcher } from '../../functions/dispatch.ts';
 import type { ApiRequest, ApiResponse, UploadedFile } from '../../functions/_shared/http.ts';
 import { createDb } from './db.ts';
 import { createServices } from './services.ts';
@@ -94,6 +94,7 @@ function toApiRequest(req: IncomingMessage, payload: { body: unknown; files?: Up
 }
 
 async function write(res: ServerResponse, out: ApiResponse): Promise<void> {
+  if (res.destroyed || res.writableEnded) return;
   if (out.stream) {
     res.writeHead(out.status, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -102,10 +103,10 @@ async function write(res: ServerResponse, out: ApiResponse): Promise<void> {
       ...(out.headers ?? {}),
     });
     for await (const frame of out.stream) {
-      if (res.destroyed) break;
+      if (res.destroyed || res.writableEnded) break;
       res.write(frame);
     }
-    res.end();
+    if (!res.destroyed && !res.writableEnded) res.end();
     return;
   }
 
@@ -129,9 +130,24 @@ const server = createServer((req, res) => {
     } catch (err) {
       const status = (err as { status?: number }).status ?? 500;
       const code = (err as { code?: string }).code ?? 'INTERNAL_ERROR';
+      const message = (err as Error)?.message ?? String(err);
+      if (res.headersSent || res.writableEnded) {
+        console.error(`[server] 响应头已发送后发生异常 (${req.method} ${req.url}):`, err);
+        if (!res.destroyed && !res.writableEnded) {
+          try {
+            const payload = JSON.stringify({ error: { code, message, retryable: false } });
+            res.write(`event: error\ndata: ${payload}\n\n`);
+          } catch {
+            // 连接已断开时忽略写入失败
+          } finally {
+            res.end();
+          }
+        }
+        return;
+      }
       await write(res, {
         status,
-        body: { error: { code, message: (err as Error).message, retryable: false } },
+        body: { error: { code, message, retryable: false } },
       });
     }
   })();

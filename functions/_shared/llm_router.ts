@@ -37,7 +37,11 @@ export interface StageSlot {
   params?: {
     maxTokens?: string | number;
     tokenParam?: 'max_completion_tokens' | 'max_tokens';
+    topP?: number;
+    stream?: boolean;
     visionDetail?: 'auto' | 'high' | 'low';
+    embedDim?: string | number;
+    embedNorm?: boolean;
   };
 }
 
@@ -64,15 +68,36 @@ export interface ResolvedStage {
   keySource: 'request' | 'env' | 'none';
   hasKey: boolean;
   overridden: boolean;
+  visionDetail?: 'auto' | 'high' | 'low';
 }
 
 export type ChatContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'high' | 'low' } };
 
+export interface ToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface ToolCallItem {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string | ChatContentPart[];
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | ChatContentPart[] | null;
+  tool_call_id?: string;
+  tool_calls?: ToolCallItem[];
 }
 
 export interface ChatRequest {
@@ -82,6 +107,9 @@ export interface ChatRequest {
   maxTokens?: number;
   /** 要求模型返回严格 JSON 时置真：real 模式会带 response_format，stub 模式由生成器保证 */
   jsonMode?: boolean;
+  /** OpenAI 兼容 Function Calling 工具声明 */
+  tools?: ToolDefinition[];
+  toolChoice?: 'auto' | 'none';
   timeoutMs?: number;
   /**
    * 交给确定性 stub 生成器的结构化输入。real 模式忽略此字段（内容只来自 messages），
@@ -92,6 +120,7 @@ export interface ChatRequest {
 
 export interface ChatResponse {
   text: string;
+  toolCalls?: ToolCallItem[];
   stage: LlmStage;
   model: string;
   engine: 'stub' | 'openai_compatible';
@@ -105,11 +134,99 @@ export interface EmbedRequest {
   timeoutMs?: number;
 }
 
+export const LOCAL_SENTENCE_TRANSFORMERS_URL = 'local://sentence-transformers';
+
+export function isLocalSentenceTransformersUrl(baseUrl: string | undefined | null): boolean {
+  return (baseUrl ?? '').trim().toLowerCase().startsWith('local://');
+}
+
+export function isLocalHttpUrl(baseUrl: string | undefined | null): boolean {
+  const raw = (baseUrl ?? '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.startsWith('192.168.') ||
+      host.startsWith('10.')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isLocalModelUrl(baseUrl: string | undefined | null): boolean {
+  return isLocalSentenceTransformersUrl(baseUrl) || isLocalHttpUrl(baseUrl);
+}
+
+export interface LocalEmbedOptions {
+  dim?: number;
+  normalize?: boolean;
+}
+
+/** 本机直读向量权重引擎端口（由 server/src/local_embed.ts 提供，云端无状态环境可不注入） */
+export interface LocalEmbedPort {
+  test(model: string, opts?: LocalEmbedOptions): Promise<{ dim: number; device: string; latencyMs: number }>;
+  embed(
+    model: string,
+    inputs: string[],
+    opts?: LocalEmbedOptions,
+  ): Promise<{ vectors: number[][]; dim: number; device: string }>;
+}
+
+export function parsePositiveInt(val: unknown): number | undefined {
+  if (typeof val === 'number') {
+    return Number.isInteger(val) && val > 0 ? val : undefined;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  }
+  return undefined;
+}
+
+export function isUnsupportedDimensionError(detail: string): boolean {
+  return /\bdimensions?\b|unknown.{0,24}param|unrecognized.{0,24}(?:param|field|argument)|unsupported.{0,24}(?:param|field|argument)|extra_forbidden|additional properties/i.test(
+    detail,
+  );
+}
+
+/** 云端 /embeddings 单次请求最大条数（兼容 DashScope/通义千问单批上限 10 条等主流厂商限制） */
+const CLOUD_EMBED_MAX_BATCH = 10;
+
+/**
+ * DashScope 的通义千问 3 系默认开启思考模式，单次调用会先输出数千推理 token；
+ * 平台单次请求上限约 60s，所有阶段统一显式关闭思考换取速度
+ */
+export function shouldDisableThinking(model: string, baseUrl: string): boolean {
+  if (!/qwen3|qwen-(plus|flash|turbo)/i.test(model)) return false;
+  try {
+    return /(^|\.)dashscope\.aliyuncs\.com$/i.test(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function l2Normalize(vec: number[]): number[] {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i += 1) sumSq += vec[i] * vec[i];
+  if (sumSq <= 0) return vec;
+  const norm = Math.sqrt(sumSq);
+  if (Math.abs(norm - 1) < 1e-6) return vec;
+  return vec.map((v) => v / norm);
+}
+
 export interface EmbedResponse {
   /** 与 inputs 一一对应；null 表示 Embedding 槽位未配置，检索层据此降级纯 BM25 */
   vectors: number[][] | null;
   dim: number | null;
-  engine: 'stub' | 'openai_compatible';
+  engine: 'stub' | 'openai_compatible' | 'local_python';
   model: string;
 }
 
@@ -148,6 +265,8 @@ export interface StubRegistry {
 export interface LlmRouter {
   mode: 'stub' | 'real';
   resolve(stage: LlmStage): ResolvedStage;
+  /** 当前请求是否已具备可运行的向量模型（本地权重目录 / 本地 HTTP / 云端 API） */
+  canEmbed(): boolean;
   chat(req: ChatRequest): Promise<ChatResponse>;
   /** 真 SSE 流式对话：使用模式直连上游 stream=true 实时吐字，展示模式按短片模拟 */
   chatStream(req: ChatRequest): AsyncIterable<string>;
@@ -156,7 +275,7 @@ export interface LlmRouter {
   status(): ResolvedStage[];
 }
 
-const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = 90_000;
 const DEFAULT_KEY_RPM = 20;
 
 export interface RateLimiter {
@@ -210,6 +329,7 @@ export function readEnvDefaults(read: (key: string) => string | undefined): LlmE
 export interface LlmRouterOptions {
   rateLimitKey?: string;
   defaultKeyLimiter?: RateLimiter;
+  localEmbed?: LocalEmbedPort;
 }
 
 export function createLlmRouter(
@@ -219,7 +339,7 @@ export function createLlmRouter(
   options: LlmRouterOptions = {},
 ): LlmRouter {
   const guardDefaultKeyRate = (resolved: ResolvedStage) => {
-    if (resolved.keySource === 'env' && options.defaultKeyLimiter) {
+    if (resolved.keySource === 'env' && !isLocalModelUrl(resolved.baseUrl) && options.defaultKeyLimiter) {
       options.defaultKeyLimiter.consume(options.rateLimitKey || 'default');
     }
   };
@@ -237,15 +357,23 @@ export function createLlmRouter(
       '';
     const rawKey = (useOverride ? slot?.apiKey?.trim() : '') || global.apiKey?.trim() || '';
     const envKey = env.apiKey;
-    const temperature = Number.isFinite(slot?.temperature) ? (slot?.temperature as number) : 0.2;
+    const effectiveSlot = useOverride ? slot : global;
+    const temperature = Number.isFinite(effectiveSlot?.temperature)
+      ? (effectiveSlot?.temperature as number)
+      : Number.isFinite(slot?.temperature)
+        ? (slot?.temperature as number)
+        : 0.2;
+    const rawDetail = effectiveSlot?.params?.visionDetail;
+    const visionDetail = rawDetail === 'auto' || rawDetail === 'high' || rawDetail === 'low' ? rawDetail : undefined;
     return {
       stage,
       baseUrl,
       model,
       temperature,
       keySource: rawKey ? 'request' : envKey ? 'env' : 'none',
-      hasKey: Boolean(rawKey || envKey),
+      hasKey: Boolean(rawKey || envKey || isLocalModelUrl(baseUrl)),
       overridden: Boolean(slot?.enabledOverride),
+      ...(visionDetail ? { visionDetail } : {}),
     };
   };
 
@@ -253,12 +381,11 @@ export function createLlmRouter(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
       const res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
-        },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -284,18 +411,29 @@ export function createLlmRouter(
     }
   };
 
+  const canRunStageReal = (stage: LlmStage): boolean => {
+    const resolved = resolve(stage);
+    if (!resolved.baseUrl || !resolved.model) return false;
+    if (isLocalSentenceTransformersUrl(resolved.baseUrl)) {
+      return stage === 'embedding' && Boolean(options.localEmbed);
+    }
+    if (isLocalHttpUrl(resolved.baseUrl)) return true;
+    return resolved.keySource === 'request' || (env.mode === 'real' && resolved.keySource === 'env');
+  };
+
   return {
     mode: env.mode,
     resolve,
+    canEmbed: () => canRunStageReal('embedding'),
     status: () => LLM_STAGES.map(resolve),
     async chat(req) {
       const resolved = resolve(req.stage);
       const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
-      // 使用模式优先：客户端为该阶段提供了完整 API 配置时，即使服务端默认 LLM_MODE=stub 也发起真实调用
-      const hasRequestConfig =
-        resolved.keySource === 'request' && Boolean(resolved.baseUrl && resolved.model);
+      const isLocalHttp = isLocalHttpUrl(resolved.baseUrl);
+      const hasClientReady =
+        Boolean(resolved.baseUrl && resolved.model) && (resolved.keySource === 'request' || isLocalHttp);
 
-      if (env.mode === 'stub' && !hasRequestConfig) {
+      if (env.mode === 'stub' && !hasClientReady) {
         const gen = stubs.chat.get(req.stage) ?? stubs.chat.get('default');
         if (!gen) {
           throw new LlmError('LLM_CONFIG_INVALID', `槽位 ${req.stage} 未注册确定性 stub 生成器`, { status: 500 });
@@ -310,7 +448,7 @@ export function createLlmRouter(
       }
 
       const key = clientKeyFor(req.stage, clientConfig, env, resolved);
-      if (!resolved.baseUrl || !resolved.model || !key) {
+      if (!resolved.baseUrl || !resolved.model || (!key && !isLocalHttp)) {
         throw new LlmError(
           'LLM_CONFIG_INVALID',
           `槽位 ${req.stage} 缺少 baseUrl / model / API Key，无法发起真实模型调用`,
@@ -324,22 +462,52 @@ export function createLlmRouter(
       const tokenParam = slot?.params?.tokenParam === 'max_completion_tokens' ? 'max_completion_tokens' : 'max_tokens';
       const configuredMaxTokens = Number(slot?.params?.maxTokens ?? 0);
       const maxTokens = req.maxTokens ?? (Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0 ? configuredMaxTokens : undefined);
+      const configuredTopP = Number(slot?.params?.topP);
       const payload: Record<string, unknown> = {
         model: resolved.model,
         messages: req.messages,
         temperature: req.temperature ?? resolved.temperature,
       };
+      if (Number.isFinite(configuredTopP) && configuredTopP >= 0 && configuredTopP < 1) {
+        payload.top_p = configuredTopP;
+      }
       if (maxTokens) payload[tokenParam] = maxTokens;
       if (req.jsonMode) payload.response_format = { type: 'json_object' };
-      const json = (await post(`${trimSlash(resolved.baseUrl)}/chat/completions`, key, payload, timeoutMs)) as {
-        choices?: { message?: { content?: string } }[];
+      if (req.tools && req.tools.length > 0) {
+        payload.tools = req.tools;
+        if (req.toolChoice) payload.tool_choice = req.toolChoice;
+      }
+      const disableThinking = shouldDisableThinking(resolved.model, resolved.baseUrl);
+      if (disableThinking) payload.enable_thinking = false;
+      const url = `${trimSlash(resolved.baseUrl)}/chat/completions`;
+      let json: {
+        choices?: { message?: { content?: string | null; tool_calls?: ToolCallItem[] } }[];
         model?: string;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
-      const text = json.choices?.[0]?.message?.content ?? '';
-      if (!text) throw new LlmError('LLM_UPSTREAM_ERROR', '上游模型返回空内容', { status: 502, retryable: true });
+      try {
+        json = (await post(url, key, payload, timeoutMs)) as typeof json;
+      } catch (err) {
+        // 少数兼容层不认 enable_thinking，去掉后重试一次，不让时延优化拖垮诊断
+        const retryable =
+          disableThinking &&
+          err instanceof LlmError &&
+          err.code === 'LLM_UPSTREAM_ERROR' &&
+          /\b400\b/.test(err.message) &&
+          /enable_thinking/i.test(err.message);
+        if (!retryable) throw err;
+        delete payload.enable_thinking;
+        json = (await post(url, key, payload, timeoutMs)) as typeof json;
+      }
+      const msg = json.choices?.[0]?.message;
+      const text = typeof msg?.content === 'string' ? msg.content : '';
+      const toolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0 ? msg.tool_calls : undefined;
+      if (!text && !toolCalls) {
+        throw new LlmError('LLM_UPSTREAM_ERROR', '上游模型返回空内容', { status: 502, retryable: true });
+      }
       return {
         text,
+        ...(toolCalls ? { toolCalls } : {}),
         stage: req.stage,
         model: json.model ?? resolved.model,
         engine: 'openai_compatible',
@@ -352,10 +520,11 @@ export function createLlmRouter(
     async *chatStream(req) {
       const resolved = resolve(req.stage);
       const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
-      const hasRequestConfig =
-        resolved.keySource === 'request' && Boolean(resolved.baseUrl && resolved.model);
+      const isLocalHttp = isLocalHttpUrl(resolved.baseUrl);
+      const hasClientReady =
+        Boolean(resolved.baseUrl && resolved.model) && (resolved.keySource === 'request' || isLocalHttp);
 
-      if (env.mode === 'stub' && !hasRequestConfig) {
+      if (env.mode === 'stub' && !hasClientReady) {
         const gen = stubs.chat.get(req.stage) ?? stubs.chat.get('default');
         if (!gen) {
           throw new LlmError('LLM_CONFIG_INVALID', `槽位 ${req.stage} 未注册确定性 stub 生成器`, { status: 500 });
@@ -368,7 +537,7 @@ export function createLlmRouter(
       }
 
       const key = clientKeyFor(req.stage, clientConfig, env, resolved);
-      if (!resolved.baseUrl || !resolved.model || !key) {
+      if (!resolved.baseUrl || !resolved.model || (!key && !isLocalHttp)) {
         throw new LlmError(
           'LLM_CONFIG_INVALID',
           `槽位 ${req.stage} 缺少 baseUrl / model / API Key，无法发起流式模型调用`,
@@ -385,26 +554,73 @@ export function createLlmRouter(
       const configuredMaxTokens = Number(slot?.params?.maxTokens ?? 0);
       const maxTokens =
         req.maxTokens ?? (Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0 ? configuredMaxTokens : undefined);
+      const configuredTopP = Number(slot?.params?.topP);
+      const streamEnabled = slot?.params?.stream !== false;
       const payload: Record<string, unknown> = {
         model: resolved.model,
         messages: req.messages,
         temperature: req.temperature ?? resolved.temperature,
-        stream: true,
+        stream: streamEnabled,
       };
+      if (Number.isFinite(configuredTopP) && configuredTopP >= 0 && configuredTopP < 1) {
+        payload.top_p = configuredTopP;
+      }
       if (maxTokens) payload[tokenParam] = maxTokens;
+      const disableThinking = shouldDisableThinking(resolved.model, resolved.baseUrl);
+      if (disableThinking) payload.enable_thinking = false;
+
+      if (!streamEnabled) {
+        const url = `${trimSlash(resolved.baseUrl)}/chat/completions`;
+        let json: { choices?: { message?: { content?: string | null } }[] };
+        try {
+          json = (await post(url, key, payload, Math.max(timeoutMs, 45_000))) as typeof json;
+        } catch (err) {
+          const retryable =
+            disableThinking &&
+            err instanceof LlmError &&
+            err.code === 'LLM_UPSTREAM_ERROR' &&
+            /\b400\b/.test(err.message) &&
+            /enable_thinking/i.test(err.message);
+          if (!retryable) throw err;
+          delete payload.enable_thinking;
+          json = (await post(url, key, payload, Math.max(timeoutMs, 45_000))) as typeof json;
+        }
+        const text = typeof json.choices?.[0]?.message?.content === 'string' ? json.choices[0].message.content : '';
+        if (!text) {
+          throw new LlmError('LLM_UPSTREAM_ERROR', '上游模型返回空内容', { status: 502, retryable: true });
+        }
+        yield text;
+        return;
+      }
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000));
       try {
-        const res = await fetch(`${trimSlash(resolved.baseUrl)}/chat/completions`, {
+        const reqHeaders: Record<string, string> = { 'content-type': 'application/json' };
+        if (key) reqHeaders.authorization = `Bearer ${key}`;
+        const url = `${trimSlash(resolved.baseUrl)}/chat/completions`;
+        let res = await fetch(url, {
           method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${key}`,
-          },
+          headers: reqHeaders,
           body: JSON.stringify(payload),
           signal: controller.signal,
         });
+        if (res.status === 400 && disableThinking) {
+          const errText = await res.text().catch(() => '');
+          if (/enable_thinking/i.test(errText)) {
+            delete payload.enable_thinking;
+            res = await fetch(url, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: JSON.stringify(payload),
+              signal: controller.signal,
+            });
+          } else {
+            throw new LlmError('LLM_UPSTREAM_ERROR', `上游模型返回 400：${errText.slice(0, 300)}`, {
+              status: 502,
+            });
+          }
+        }
         if (res.status === 429) throw new LlmError('RATE_LIMITED', '上游模型限流', { status: 429, retryable: true });
         if (!res.ok) {
           const detail = (await res.text().catch(() => '')).slice(0, 300);
@@ -464,10 +680,44 @@ export function createLlmRouter(
       const stage: LlmStage = 'embedding';
       const resolved = resolve(stage);
       const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
-      const hasRequestConfig =
-        resolved.keySource === 'request' && Boolean(resolved.baseUrl && resolved.model);
+      const slot = clientConfig.embedding?.enabledOverride ? clientConfig.embedding : clientConfig.default;
+      const embedDim = parsePositiveInt(slot?.params?.embedDim);
+      const embedNorm = slot?.params?.embedNorm !== false;
 
-      if (env.mode === 'stub' && !hasRequestConfig) {
+      // 优先：本机直读权重目录（Python sentence-transformers）
+      if (isLocalSentenceTransformersUrl(resolved.baseUrl) && resolved.model) {
+        if (!options.localEmbed) {
+          throw new LlmError(
+            'LLM_CONFIG_INVALID',
+            '当前运行环境未启用本机 Python 向量推理引擎（仅本地 server/ 支持 local://sentence-transformers）',
+            { status: 400 },
+          );
+        }
+        try {
+          const out = await options.localEmbed.embed(resolved.model, req.inputs, {
+            ...(embedDim ? { dim: embedDim } : {}),
+            normalize: embedNorm,
+          });
+          return {
+            vectors: out.vectors,
+            dim: out.dim,
+            engine: 'local_python',
+            model: resolved.model,
+          };
+        } catch (err) {
+          throw new LlmError(
+            'LLM_UPSTREAM_ERROR',
+            `本机向量模型推理失败：${err instanceof Error ? err.message : String(err)}`,
+            { status: 502, retryable: false },
+          );
+        }
+      }
+
+      const isLocalHttp = isLocalHttpUrl(resolved.baseUrl);
+      const hasClientReady =
+        Boolean(resolved.baseUrl && resolved.model) && (resolved.keySource === 'request' || isLocalHttp);
+
+      if (env.mode === 'stub' && !hasClientReady) {
         const gen = stubs.embed.get(stage);
         if (!gen) {
           // 未注册向量 stub 时按「Embedding 未配置」处理，检索层据此降级为纯 BM25
@@ -478,26 +728,59 @@ export function createLlmRouter(
       }
 
       const key = clientKeyFor(stage, clientConfig, env, resolved);
-      if (!resolved.baseUrl || !resolved.model || !key) {
+      if (!resolved.baseUrl || !resolved.model || (!key && !isLocalHttp)) {
         return { vectors: null, dim: null, engine: 'openai_compatible', model: resolved.model || '' };
       }
       guardDefaultKeyRate(resolved);
-      const json = (await post(`${trimSlash(resolved.baseUrl)}/embeddings`, key, {
-        model: resolved.model,
-        input: req.inputs,
-      }, timeoutMs)) as {
-        data?: { embedding: number[] }[];
-        model?: string;
-      };
-      const vectors = (json.data ?? []).map((d) => d.embedding);
-      if (vectors.length !== req.inputs.length || vectors.some((v) => !Array.isArray(v) || v.length === 0)) {
-        throw new LlmError('LLM_UPSTREAM_ERROR', 'Embedding 返回条数或维度不合法', { status: 502, retryable: true });
+      const endpoint = `${trimSlash(resolved.baseUrl)}/embeddings`;
+      const allRawVectors: number[][] = [];
+      let useDimensions = Boolean(embedDim);
+      let reportedModel = resolved.model;
+
+      for (let offset = 0; offset < req.inputs.length; offset += CLOUD_EMBED_MAX_BATCH) {
+        const chunk = req.inputs.slice(offset, offset + CLOUD_EMBED_MAX_BATCH);
+        const baseBody: Record<string, unknown> = {
+          model: resolved.model,
+          input: chunk,
+        };
+        let json: { data?: { embedding: number[] }[]; model?: string };
+        if (useDimensions && embedDim) {
+          try {
+            json = (await post(endpoint, key, { ...baseBody, dimensions: embedDim }, timeoutMs)) as {
+              data?: { embedding: number[] }[];
+              model?: string;
+            };
+          } catch (err) {
+            if (err instanceof LlmError && /返回 400/.test(err.message) && isUnsupportedDimensionError(err.message)) {
+              useDimensions = false;
+              json = (await post(endpoint, key, baseBody, timeoutMs)) as {
+                data?: { embedding: number[] }[];
+                model?: string;
+              };
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          json = (await post(endpoint, key, baseBody, timeoutMs)) as {
+            data?: { embedding: number[] }[];
+            model?: string;
+          };
+        }
+        if (json.model) reportedModel = json.model;
+        const chunkVectors = (json.data ?? []).map((d) => d.embedding);
+        if (chunkVectors.length !== chunk.length || chunkVectors.some((v) => !Array.isArray(v) || v.length === 0)) {
+          throw new LlmError('LLM_UPSTREAM_ERROR', 'Embedding 返回条数或维度不合法', { status: 502, retryable: true });
+        }
+        allRawVectors.push(...chunkVectors);
       }
+
+      const vectors = embedNorm ? allRawVectors.map(l2Normalize) : allRawVectors;
       return {
         vectors,
         dim: vectors[0]?.length ?? null,
         engine: 'openai_compatible',
-        model: json.model ?? resolved.model,
+        model: reportedModel,
       };
     },
   };

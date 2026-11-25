@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { fieldDiffView } from '../domain/diff';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { fieldDiffView, normalizeForCompare, pairResumeEntries, type DiffKind } from '../domain/diff';
 import {
   CORE_MODULE_ORDER,
   POOL_MODULE_ORDER,
@@ -17,6 +17,14 @@ interface ResumeTemplatePreviewProps {
   baselineModules?: ResumeModules | null;
   highlightedItemId?: string | null;
   flashedItemId?: string | null;
+  onPageCountChange?: (pageCount: number) => void;
+}
+
+/** 增删标记保留 del / ins 语义，供读屏与样式共用 */
+function Mark({ kind, children }: { kind: DiffKind; children: ReactNode }) {
+  if (kind === 'del') return <del className="sheet-diff-del">{children}</del>;
+  if (kind === 'add') return <ins className="sheet-diff-add">{children}</ins>;
+  return <span>{children}</span>;
 }
 
 /** 模板内字段级行内 Diff（中文按字、英文按词） */
@@ -31,23 +39,34 @@ function DiffText({
 }) {
   if (!comparing) return <>{value}</>;
   const prev = baseValue ?? '';
-  if (prev === value) return <>{value}</>;
+  // 差异只剩排版（项目符号 / 空白 / 空行）时原样展示，不给同一段文字上色
+  if (prev === value || normalizeForCompare(prev) === normalizeForCompare(value)) return <>{value}</>;
   const view = fieldDiffView(prev, value);
+
+  if (view.mode === 'lines') {
+    const rows: Array<{ text: string; kind: DiffKind }> = [];
+    for (const chunk of view.chunks) {
+      for (const line of chunk.text.replace(/\n$/, '').split('\n')) rows.push({ text: line, kind: chunk.kind });
+    }
+    return (
+      <>
+        {rows.map((row, i) => (
+          <Fragment key={i}>
+            {i > 0 ? <br /> : null}
+            <Mark kind={row.kind}>{row.text}</Mark>
+          </Fragment>
+        ))}
+      </>
+    );
+  }
+
   return (
     <>
-      {view.chunks.map((chunk, i) =>
-        chunk.kind === 'same' ? (
-          <span key={i}>{chunk.text}</span>
-        ) : chunk.kind === 'del' ? (
-          <del key={i} className="sheet-diff-del">
-            {chunk.text}
-          </del>
-        ) : (
-          <ins key={i} className="sheet-diff-add">
-            {chunk.text}
-          </ins>
-        ),
-      )}
+      {view.chunks.map((chunk, i) => (
+        <Mark key={i} kind={chunk.kind}>
+          {chunk.text}
+        </Mark>
+      ))}
     </>
   );
 }
@@ -93,33 +112,90 @@ function DiffBullets({
     );
   }
 
-  // 修改态：按位置对齐并识别纯增/纯删/改写
+  // 修改态：先匹配完全相同行，再按文本相似度就近配对改写行，避免增删一行后全部错位
   const maxLen = Math.max(curr.length, prev.length);
   if (maxLen === 0) return null;
-  const prevSet = new Set(prev);
-  const currSet = new Set(curr);
+  const lineKey = (line: string) => line.replace(/\s+/g, ' ').trim();
+  const bigrams = (text: string): Set<string> => {
+    const s = lineKey(text).replace(/\s+/g, '');
+    const set = new Set<string>();
+    if (s.length <= 2) {
+      if (s) set.add(s);
+      return set;
+    }
+    for (let i = 0; i < s.length - 1; i += 1) set.add(s.slice(i, i + 2));
+    return set;
+  };
+  const similarity = (a: string, b: string): number => {
+    const sa = bigrams(a);
+    const sb = bigrams(b);
+    if (sa.size === 0 || sb.size === 0) return 0;
+    let inter = 0;
+    for (const g of sa) if (sb.has(g)) inter += 1;
+    return (2 * inter) / (sa.size + sb.size);
+  };
+
+  const usedPrev = new Set<number>();
+  const matchedPrevForCurr = new Map<number, { kind: 'same' | 'changed'; prevIdx: number }>();
+
+  // 1) 精确匹配未改动行
+  curr.forEach((line, idx) => {
+    const k = lineKey(line);
+    const pIdx = prev.findIndex((p, j) => !usedPrev.has(j) && lineKey(p) === k);
+    if (pIdx >= 0) {
+      usedPrev.add(pIdx);
+      matchedPrevForCurr.set(idx, { kind: 'same', prevIdx: pIdx });
+    }
+  });
+
+  // 2) 对未匹配行按相似度配对改写（阈值 >= 0.32）
+  curr.forEach((line, idx) => {
+    if (matchedPrevForCurr.has(idx)) return;
+    let bestIdx = -1;
+    let bestScore = 0.32;
+    prev.forEach((p, j) => {
+      if (usedPrev.has(j)) return;
+      const score = similarity(line, p);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = j;
+      }
+    });
+    if (bestIdx >= 0) {
+      usedPrev.add(bestIdx);
+      matchedPrevForCurr.set(idx, { kind: 'changed', prevIdx: bestIdx });
+    }
+  });
 
   const items: Array<{ key: string; kind: 'same' | 'added' | 'removed' | 'changed'; curr?: string; prev?: string }> = [];
-  const usedPrev = new Set<number>();
+  let prevCursor = 0;
 
   curr.forEach((line, idx) => {
-    if (prevSet.has(line)) {
-      const pIdx = prev.findIndex((p, j) => p === line && !usedPrev.has(j));
-      if (pIdx >= 0) usedPrev.add(pIdx);
+    const match = matchedPrevForCurr.get(idx);
+    const anchorPrev = match ? match.prevIdx : prevCursor;
+    while (prevCursor < anchorPrev) {
+      if (!usedPrev.has(prevCursor)) {
+        items.push({ key: `r-${prevCursor}`, kind: 'removed', prev: prev[prevCursor] });
+      }
+      prevCursor += 1;
+    }
+    if (match?.kind === 'same') {
       items.push({ key: `c-${idx}`, kind: 'same', curr: line });
-    } else if (idx < prev.length && !currSet.has(prev[idx]) && !usedPrev.has(idx)) {
-      usedPrev.add(idx);
-      items.push({ key: `m-${idx}`, kind: 'changed', curr: line, prev: prev[idx] });
+      prevCursor = Math.max(prevCursor, match.prevIdx + 1);
+    } else if (match?.kind === 'changed') {
+      items.push({ key: `m-${idx}`, kind: 'changed', curr: line, prev: prev[match.prevIdx] });
+      prevCursor = Math.max(prevCursor, match.prevIdx + 1);
     } else {
       items.push({ key: `a-${idx}`, kind: 'added', curr: line });
     }
   });
 
-  prev.forEach((line, idx) => {
-    if (!usedPrev.has(idx)) {
-      items.push({ key: `r-${idx}`, kind: 'removed', prev: line });
+  while (prevCursor < prev.length) {
+    if (!usedPrev.has(prevCursor)) {
+      items.push({ key: `r-${prevCursor}`, kind: 'removed', prev: prev[prevCursor] });
     }
-  });
+    prevCursor += 1;
+  }
 
   return (
     <ul className="sheet-bullets">
@@ -151,51 +227,6 @@ function DiffBullets({
   );
 }
 
-interface PairedEntry {
-  id: string;
-  status: 'same' | 'added' | 'removed' | 'changed';
-  curr?: ResumeEntry;
-  base?: ResumeEntry;
-}
-
-function entryFieldsEqual(a: ResumeEntry, b: ResumeEntry): boolean {
-  const keys = new Set([...Object.keys(a.fields), ...Object.keys(b.fields)]);
-  for (const k of keys) {
-    if ((a.fields[k] ?? '').trim() !== (b.fields[k] ?? '').trim()) return false;
-  }
-  return true;
-}
-
-function pairEntries(currList: ResumeEntry[], baseList: ResumeEntry[], comparing: boolean): PairedEntry[] {
-  if (!comparing) {
-    return currList.map((e) => ({ id: e.id, status: 'same', curr: e }));
-  }
-  const baseById = new Map(baseList.map((e) => [e.id, e]));
-  const matchedBaseIds = new Set<string>();
-  const out: PairedEntry[] = [];
-
-  for (const curr of currList) {
-    const base = baseById.get(curr.id);
-    if (!base) {
-      out.push({ id: curr.id, status: 'added', curr });
-    } else {
-      matchedBaseIds.add(base.id);
-      out.push({
-        id: curr.id,
-        status: entryFieldsEqual(curr, base) ? 'same' : 'changed',
-        curr,
-        base,
-      });
-    }
-  }
-  for (const base of baseList) {
-    if (!matchedBaseIds.has(base.id)) {
-      out.push({ id: `removed:${base.id}`, status: 'removed', base });
-    }
-  }
-  return out;
-}
-
 function unionModuleKeys(curr: ResumeModules, base?: ResumeModules | null): ResumeModuleKey[] {
   if (!base) return orderedEnabledStates(curr).map((s) => s.moduleKey);
   const currKeys = new Set(orderedEnabledStates(curr).map((s) => s.moduleKey));
@@ -220,9 +251,34 @@ export function ResumeTemplatePreview({
   baselineModules,
   highlightedItemId = null,
   flashedItemId = null,
+  onPageCountChange,
 }: ResumeTemplatePreviewProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const comparing = Boolean(baselineModules);
+  const [pageBreakOffsets, setPageBreakOffsets] = useState<number[]>([]);
+
+  useEffect(() => {
+    const el = sheetRef.current;
+    if (!el) return;
+    const measure = () => {
+      const width = el.clientWidth;
+      const height = el.scrollHeight;
+      if (width <= 0) return;
+      // 标准 A4 纸张纵横比 297 / 210 ≈ 1.4143，留 12px 容差避免微小误差误报分页
+      const pageHeight = Math.round(width * (297 / 210));
+      const count = Math.max(1, Math.ceil(Math.max(0, height - 12) / pageHeight));
+      const breaks: number[] = [];
+      for (let i = 1; i < count; i += 1) {
+        breaks.push(i * pageHeight);
+      }
+      setPageBreakOffsets(breaks);
+      onPageCountChange?.(count);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [modules, baselineModules, onPageCountChange]);
 
   useEffect(() => {
     if (!highlightedItemId || !sheetRef.current) return;
@@ -240,7 +296,7 @@ export function ResumeTemplatePreview({
   // 1. 基础信息
   const currBasic = activeEntriesOf(modules, 'basic_info');
   const baseBasic = activeEntriesOf(baselineModules, 'basic_info');
-  const pairedBasic = pairEntries(currBasic, baseBasic, comparing);
+  const pairedBasic = pairResumeEntries('basic_info', currBasic, baseBasic, comparing);
 
   const namePair = pairedBasic.find((p) => {
     const label = (p.curr?.fields.label ?? p.base?.fields.label ?? '').trim();
@@ -253,7 +309,7 @@ export function ResumeTemplatePreview({
     .filter((k) => k !== 'basic_info')
     .map((key) => ({
       moduleKey: key,
-      pairs: pairEntries(activeEntriesOf(modules, key), activeEntriesOf(baselineModules, key), comparing),
+      pairs: pairResumeEntries(key, activeEntriesOf(modules, key), activeEntriesOf(baselineModules, key), comparing),
     }))
     .filter(({ pairs }) => pairs.length > 0);
 
@@ -270,6 +326,18 @@ export function ResumeTemplatePreview({
 
   return (
     <div ref={sheetRef} className="resume-sheet" aria-label={comparing ? '简历模板版本对比' : '简历模板'}>
+      {pageBreakOffsets.map((top, idx) => (
+        <div
+          key={`pb-${idx}`}
+          className="sheet-page-break"
+          style={{ top: `${top}px` }}
+          aria-hidden="true"
+        >
+          <span className="sheet-page-break-tag">
+            P{idx + 1} / P{idx + 2}
+          </span>
+        </div>
+      ))}
       {namePair || metaPairs.length > 0 ? (
         <header className="sheet-header" data-module-key="basic_info">
           {namePair ? (

@@ -223,6 +223,15 @@ export const VENDOR_TEMPLATES: VendorTemplate[] = [
     note: 'model 填 deployment 名，需带 api-version',
   },
   {
+    id: 'local-st',
+    label: '本机模型（文件夹）',
+    group: '本地自托管',
+    baseUrl: 'local://sentence-transformers',
+    envPrefix: 'LOCAL_EMBED',
+    suggestions: [],
+    note: '选择本机模型文件夹，无需 API 地址与 Key',
+  },
+  {
     id: 'ollama',
     label: 'Ollama 本地',
     group: '本地自托管',
@@ -231,7 +240,10 @@ export const VENDOR_TEMPLATES: VendorTemplate[] = [
     suggestions: [
       { kind: 'chat', model: 'qwen2.5:7b' },
       { kind: 'vision', model: 'qwen2.5vl:7b' },
+      { kind: 'embedding', model: 'bge-m3' },
       { kind: 'embedding', model: 'nomic-embed-text' },
+      { kind: 'embedding', model: 'qwen3-embedding' },
+      { kind: 'embedding', model: 'mxbai-embed-large' },
     ],
     note: '本地调用无需 Key',
   },
@@ -241,8 +253,23 @@ export const VENDOR_TEMPLATES: VendorTemplate[] = [
     group: '本地自托管',
     baseUrl: 'http://127.0.0.1:1234/v1',
     envPrefix: 'LMSTUDIO',
-    suggestions: [{ kind: 'chat', model: '' }],
+    suggestions: [
+      { kind: 'chat', model: '' },
+      { kind: 'embedding', model: 'text-embedding-bge-m3' },
+    ],
     note: 'model 填已加载模型 ID',
+  },
+  {
+    id: 'tei',
+    label: '本地向量服务（TEI / Xinference）',
+    group: '本地自托管',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    envPrefix: 'LOCAL_TEI',
+    suggestions: [
+      { kind: 'embedding', model: 'bge-m3' },
+      { kind: 'embedding', model: 'bge-large-zh-v1.5' },
+    ],
+    note: '兼容 OpenAI /v1/embeddings，无需 Key',
   },
   {
     id: 'vllm',
@@ -266,6 +293,11 @@ export function guessModelKindById(modelId: string): ModelProfileKind {
   if (/(tts|cosyvoice|speech-1|kokoro|bark)/i.test(lower)) return 'tts';
   if (/(vl|vision|qvq|4v|pixtral|llava|internvl|minicpm-v)/i.test(lower)) return 'vision';
   return 'chat';
+}
+
+/** qwen-mt 系列是翻译专用模型：需要 input.target_lang 等翻译参数，不走通用对话接口 */
+export function isTranslationOnlyModelId(modelId: string): boolean {
+  return /(^|[-_/])qwen-mt([-_]|$)/i.test(modelId.toLowerCase());
 }
 
 export function formatContextWindow(tokens?: number): string {

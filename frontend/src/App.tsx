@@ -18,7 +18,13 @@ import { belongsToExemplarDoc, buildExemplarImportRows } from './domain/exemplar
 import { createEmptyCollection, createExperiencePost } from './domain/experienceCollection';
 import { currentQuestionIndex, markCopilotAssist } from './domain/interviewEngine';
 import { analyzeLocally } from './domain/localAnalysis';
-import { parseMarkdownToModules, renderResumeContentMd } from './domain/resumeModules';
+import {
+  getModuleDef,
+  normalizeModules,
+  parseBulletItems,
+  parseMarkdownToModules,
+  renderResumeContentMd,
+} from './domain/resumeModules';
 import {
   ModelProfileLibrary,
   emptyBindings,
@@ -28,30 +34,30 @@ import {
   resolveModelConfigMap,
 } from './domain/modelProfiles';
 import {
+  DEMO_DATA_CLIENT_ID,
+  WorkspaceDataMode,
   claimOp,
   clearOpLog,
   deterministicOpId,
   getOrCreateClientId,
   hasStoredApiKeys,
+  readDataMode,
   readModelConfigRaw,
   readModelLibraryRaw,
   readWorkspaceJson,
+  removeWorkspaceNamespace,
   resetClientId,
   sessionOpId,
+  setActiveDataClientId,
+  writeDataMode,
   writeModelConfigRaw,
   writeModelLibraryRaw,
   writeWorkspaceJson,
 } from './stores/workspace';
+import { DemoSnapshotData, ensureDemoSnapshot } from './data/demoSnapshot';
 import {
   INITIAL_BAGU_CHUNKS,
-  INITIAL_EXEMPLARS,
-  INITIAL_INTERVIEW_QUESTIONS,
-  INITIAL_MISTAKES,
-  INITIAL_PERSONA,
-  INITIAL_RESUMES,
   INITIAL_RESUME_VERSIONS,
-  INITIAL_SESSION,
-  INITIAL_SKILLS,
   INITIAL_TARGET_JDS,
   createBlankResumeDocument,
 } from './data/mockSeed';
@@ -61,9 +67,13 @@ import { MistakeBookPage } from './pages/MistakeBookPage';
 import { InterviewLaunchPreset, MockInterviewPage } from './pages/MockInterviewPage';
 import {
   AnalysisMode,
-  AppRunMode,
+  AnalysisProgressState,
+  AnalysisStepItem,
   BaguChunk,
   CopilotMessage,
+  CopilotResumeDiffProposal,
+  CopilotSession,
+  CopilotToolTrace,
   DiffSuggestion,
   ExemplarChunk,
   InterviewMode,
@@ -127,13 +137,94 @@ function readInitialModelLibrary(): ModelProfileLibrary {
   return { ...emptyLibrary(), vendors: [] };
 }
 
+const EMPTY_RESUME_FALLBACK = createBlankResumeDocument('我的简历', '');
+
+/**
+ * 「使用」模式的本机数据装载：按 clientId 分区读取，逻辑与首屏初始化共用，
+ * 切换数据面时可整体水合，避免各状态分散回落导致的半新半旧。
+ */
+function loadUsageWorkspace(clientId: string) {
+  const loadedResumes = readWorkspaceJson<ResumeDocument[] | null>(clientId, 'resumes', null);
+  const effectiveResumes = Array.isArray(loadedResumes) ? loadedResumes : [];
+  const savedSessions = readWorkspaceJson<CopilotSession[] | null>(clientId, 'copilot_sessions', null);
+  let sessions: CopilotSession[];
+  if (Array.isArray(savedSessions) && savedSessions.length > 0) {
+    sessions = savedSessions.map(normalizeCopilotSession);
+  } else {
+    const now = Date.now();
+    sessions = [
+      {
+        id: 'cs-default',
+        title: '使用指引',
+        createdAt: now,
+        updatedAt: now,
+        messages: [
+          {
+            id: 'cp-guide',
+            role: 'assistant',
+            content: GUIDE_TEXT,
+          },
+        ],
+        toolTraces: [],
+      },
+    ];
+  }
+  return {
+    persona: readWorkspaceJson<UserPersona>(clientId, 'persona', {
+      configured: false,
+      targetRole: '',
+      stage: '日常实习',
+      backgroundNote: '',
+    }),
+    resumes: effectiveResumes,
+    activeResumeId: readWorkspaceJson<string>(clientId, 'active_resume_id', effectiveResumes[0]?.id ?? ''),
+    exemplars: readWorkspaceJson<ExemplarChunk[]>(clientId, 'exemplars', []),
+    skills: readWorkspaceJson<InterviewSkill[]>(clientId, 'collections', []),
+    interviewRecords: readWorkspaceJson<InterviewRecord[]>(clientId, 'interview_records', []),
+    mistakes: readWorkspaceJson<MistakeItem[]>(clientId, 'mistakes', []),
+    copilotSessions: sessions,
+    activeCopilotSessionId: readWorkspaceJson<string>(clientId, 'active_copilot_session_id', ''),
+  };
+}
+
+/** 恢复运行态：会话内未完成的流式与进行中痕迹一律归一化为终态 */
+function normalizeCopilotSession(session: CopilotSession): CopilotSession {
+  return {
+    ...session,
+    messages: (session.messages ?? []).map((m) => ({
+      ...m,
+      streaming: false,
+      toolTraces: m.toolTraces?.map((t) => (t.status === 'running' ? { ...t, status: 'done' as const } : t)),
+    })),
+    toolTraces: (session.toolTraces ?? []).map((t) =>
+      t.status === 'running' ? { ...t, status: 'done' as const } : t,
+    ),
+  };
+}
+
 export function App() {
   const params = new URLSearchParams(window.location.search);
   const initialExamParam = params.get('exam');
   const initialModalParam = params.get('modal');
 
   const [activeTab, setActiveTab] = useState<NavTab>(readInitialTab);
-  const [persona, setPersona] = useState<UserPersona>(INITIAL_PERSONA);
+
+  // 匿名工作区身份：首访生成、本机保存，换设备可复制找回（需在依赖它的本地持久化状态之前初始化）
+  const [clientId, setClientId] = useState(getOrCreateClientId);
+  // 数据面开关：示例（指纹灯熄灭，内置快照只读）/ 使用（指纹灯点亮，本机真实记录）
+  const [dataMode, setDataMode] = useState<WorkspaceDataMode>(readDataMode);
+  const [snapshot, setSnapshot] = useState<DemoSnapshotData | null>(null);
+  const [snapshotFailed, setSnapshotFailed] = useState(false);
+  const [modeNotice, setModeNotice] = useState<string | null>(null);
+  /** 切换数据面期间关闭本地写入，避免把示例快照落进用户分区 */
+  const [localWriteEnabled, setLocalWriteEnabled] = useState(true);
+  // 每次递增都强制重新水合当前分区（清除本机缓存后使用）
+  const [hydrationNonce, setHydrationNonce] = useState(0);
+  // 本机分区数据只在首屏解析一次，切换数据面时再重新读取
+  const usageSeedRef = useRef<ReturnType<typeof loadUsageWorkspace> | null>(null);
+  const usageSeed = () => (usageSeedRef.current ??= loadUsageWorkspace(clientId));
+
+  const [persona, setPersona] = useState<UserPersona>(() => usageSeed().persona);
   const [modelLibrary, setModelLibrary] = useState<ModelProfileLibrary>(readInitialModelLibrary);
   const [modelModalOpen, setModelModalOpen] = useState(initialModalParam === 'models');
   const [copilotHover, setCopilotHover] = useState(false);
@@ -174,39 +265,91 @@ export function App() {
     setCopilotComposerFocused(false);
   };
 
-  // 匿名工作区身份：首访生成、本机保存，换设备可复制找回（需在依赖它的本地持久化状态之前初始化）
-  const [clientId, setClientId] = useState(getOrCreateClientId);
   const backendLiveRef = useRef(false);
   const [backendInfo, setBackendInfo] = useState<BackendProbeInfo>({ live: false, llmMode: 'stub' });
   const syncedResumeIdsRef = useRef<Set<string>>(new Set());
   const editSyncTimerRef = useRef<number | null>(null);
 
   // 多简历状态：每份简历独立维护版本链（modules 真源）及按版本归档的分析结果
-  const [resumes, setResumes] = useState<ResumeDocument[]>(() => {
-    const loaded = readWorkspaceJson<ResumeDocument[]>(clientId, 'resumes', INITIAL_RESUMES);
-    return Array.isArray(loaded) && loaded.length > 0 ? loaded : INITIAL_RESUMES;
-  });
-  const [activeResumeId, setActiveResumeId] = useState<string>(() =>
-    readWorkspaceJson<string>(clientId, 'active_resume_id', INITIAL_RESUMES[0].id),
-  );
+  const [resumes, setResumes] = useState<ResumeDocument[]>(() => usageSeed().resumes);
+  const [activeResumeId, setActiveResumeId] = useState<string>(() => usageSeed().activeResumeId);
   const [useExemplarRag, setUseExemplarRag] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgressState | null>(null);
+  const analysisAbortRef = useRef<AbortController | null>(null);
+  const lastAnalysisCtxRef = useRef<{
+    resumeId: string;
+    versionId: string;
+    mode: AnalysisMode;
+    jdIdParam: string | null;
+    jdId: string;
+    jdTitle: string;
+    targetJdText?: string;
+    useExemplarRag: boolean;
+    recallMatches: Record<string, { exemplarIds: string[]; engine: 'bm25+vector' | 'bm25' | 'none' }>;
+  } | null>(null);
   const [assistantDraft, setAssistantDraft] = useState<AssistantDraft | null>(null);
 
   // JD 资产（由用户自行引入，内容为空自动退回通用诊断模式）
-  const [targetJds, setTargetJds] = useState<TargetJd[]>(INITIAL_TARGET_JDS);
-  const [activeJdId, setActiveJdId] = useState(INITIAL_TARGET_JDS[0]?.id ?? '');
+  const [targetJds, setTargetJds] = useState<TargetJd[]>([]);
+  const [activeJdId, setActiveJdId] = useState('');
   const [adHocJdText, setAdHocJdText] = useState('');
 
   // Knowledge assets state（面经集与面试记录按 clientId 本地持久化，在线时同步服务端）
-  const [exemplars, setExemplars] = useState<ExemplarChunk[]>(() =>
-    readWorkspaceJson<ExemplarChunk[]>(clientId, 'exemplars', INITIAL_EXEMPLARS),
-  );
-  const [skills, setSkills] = useState<InterviewSkill[]>(() =>
-    readWorkspaceJson<InterviewSkill[]>(clientId, 'collections', INITIAL_SKILLS),
-  );
+  const [exemplars, setExemplars] = useState<ExemplarChunk[]>(() => usageSeed().exemplars);
+  const [skills, setSkills] = useState<InterviewSkill[]>(() => usageSeed().skills);
   const [baguChunks, setBaguChunks] = useState<BaguChunk[]>(INITIAL_BAGU_CHUNKS);
   const [assetNote, setAssetNote] = useState('');
+  const [embeddingSyncing, setEmbeddingSyncing] = useState(false);
+  const [embeddingProgressLabel, setEmbeddingProgressLabel] = useState('');
+
+  const refreshKnowledgeFromBackend = async () => {
+    if (!backendLiveRef.current) return;
+    const [baguRes, exRes] = await Promise.allSettled([
+      api.knowledge.listBagu({ limit: 300 }),
+      api.knowledge.listExemplars(),
+    ]);
+    if (baguRes.status === 'fulfilled' && baguRes.value.items.length > 0) {
+      setBaguChunks(baguRes.value.items);
+    }
+    if (exRes.status === 'fulfilled') {
+      setExemplars(exRes.value.items);
+    }
+  };
+
+  const handleSyncKnowledgeEmbeddings = (scope: 'all' | 'bagu' | 'exemplars' = 'all', force = false) => {
+    if (!backendLiveRef.current || embeddingSyncing) return;
+    if (!canUseApi('embedding')) {
+      setModelModalOpen(true);
+      setAssetNote('请先在模型配置中绑定本地或云端向量模型（Embedding）后再执行统一向量化');
+      return;
+    }
+    setEmbeddingSyncing(true);
+    setEmbeddingProgressLabel('向量化中…');
+    setAssetNote('正在分批向量化知识库切片…');
+    void api.knowledge
+      .syncEmbeddingsBatched({ scope, force, batchLimit: 24 }, modelConfig, (prog) => {
+        const scoped = scope === 'bagu' ? prog.stats.bagu : scope === 'exemplars' ? prog.stats.exemplars : prog.stats;
+        const label = `向量化中 (${scoped.ready}/${scoped.total})…`;
+        setEmbeddingProgressLabel(label);
+        setAssetNote(label);
+      })
+      .then(async (res) => {
+        await refreshKnowledgeFromBackend();
+        setAssetNote(
+          res.processedTotal > 0
+            ? `统一向量化完成：八股 ${res.processedBagu} 条、模范切片 ${res.processedExemplars} 条（${res.dim}维）`
+            : `当前全部 ${res.stats.total} 条记录均已向量化`,
+        );
+      })
+      .catch((err) => {
+        setAssetNote(`统一向量化失败：${err instanceof Error ? err.message : '请检查向量模型配置'}`);
+      })
+      .finally(() => {
+        setEmbeddingSyncing(false);
+        setEmbeddingProgressLabel('');
+      });
+  };
 
   // Import modal state
   const [importModalState, setImportModalState] = useState<{
@@ -225,55 +368,72 @@ export function App() {
   const [interviewRunning, setInterviewRunning] = useState(
     initialExamParam === 'strict' || initialExamParam === 'practice',
   );
-  const [interviewQuestions, setInterviewQuestions] = useState<InterviewQuestionItem[]>(
-    INITIAL_INTERVIEW_QUESTIONS,
-  );
-  const [interviewSession, setInterviewSession] = useState<InterviewSession | null>(INITIAL_SESSION);
-  const [interviewRecords, setInterviewRecords] = useState<InterviewRecord[]>(() =>
-    readWorkspaceJson<InterviewRecord[]>(clientId, 'interview_records', []),
-  );
+  const [interviewQuestions, setInterviewQuestions] = useState<InterviewQuestionItem[]>([]);
+  const [interviewSession, setInterviewSession] = useState<InterviewSession | null>(null);
+  const [interviewRecords, setInterviewRecords] = useState<InterviewRecord[]>(() => usageSeed().interviewRecords);
   const [activeRecordId, setActiveRecordId] = useState<string>('');
   const [resumingEval, setResumingEval] = useState(false);
   const [launchPreset, setLaunchPreset] = useState<InterviewLaunchPreset | null>(null);
 
-  // Mistake book state
-  const [mistakes, setMistakes] = useState<MistakeItem[]>(INITIAL_MISTAKES);
+  // Mistake book state（按 clientId 本地持久化 + 服务端双写同步）
+  const [mistakes, setMistakes] = useState<MistakeItem[]>(() => usageSeed().mistakes);
 
-  // Copilot messages
-  const [copilotMessages, setCopilotMessages] = useState<CopilotMessage[]>([
-    {
-      id: 'cp-1',
-      role: 'user',
-      content: '我当时只测过 50 篇实验室论文，没有线上百万级数据，这段指标怎么写才不虚？',
-    },
-    {
-      id: 'cp-2',
-      role: 'assistant',
-      content: '日常实习阶段面试官更看重评测意识而非数据体量。建议如实落到离线标注集：',
-      quote:
-        '基于 50 篇实验室论文构建 30 组人工标注问答对，验证 BM25 + 向量 RRF 相比纯向量在专有名词查询上的 Top-5 命中提升。',
-    },
-  ]);
+  // Copilot 多会话（各自独立记忆与工具轨迹，按 clientId 本地持久化）
+  const [copilotSessions, setCopilotSessions] = useState<CopilotSession[]>(() => usageSeed().copilotSessions);
+  const [activeCopilotSessionId, setActiveCopilotSessionId] = useState<string>(() =>
+    readWorkspaceJson<string>(clientId, 'active_copilot_session_id', ''),
+  );
+  const [runningCopilotSessionIds, setRunningCopilotSessionIds] = useState<string[]>([]);
 
-  useEffect(() => {
-    writeWorkspaceJson(clientId, 'resumes', resumes);
-  }, [clientId, resumes]);
+  const activeCopilotSession = useMemo(
+    () => copilotSessions.find((s) => s.id === activeCopilotSessionId) ?? copilotSessions[0],
+    [copilotSessions, activeCopilotSessionId],
+  );
+  const isCopilotRunning = runningCopilotSessionIds.length > 0;
 
-  useEffect(() => {
-    writeWorkspaceJson(clientId, 'active_resume_id', activeResumeId);
-  }, [clientId, activeResumeId]);
+  /* 示例模式为只读快照：本地写入整体旁路，用户分区只在「使用」模式且水合完成后才更新 */
+  const persistLocal = (namespace: string, value: unknown) => {
+    if (dataMode === 'demo' || !localWriteEnabled) return;
+    writeWorkspaceJson(clientId, namespace, value);
+  };
 
   useEffect(() => {
-    writeWorkspaceJson(clientId, 'exemplars', exemplars);
-  }, [clientId, exemplars]);
+    persistLocal('persona', persona);
+  }, [dataMode, localWriteEnabled, clientId, persona]);
 
   useEffect(() => {
-    writeWorkspaceJson(clientId, 'collections', skills);
-  }, [clientId, skills]);
+    persistLocal('resumes', resumes);
+  }, [dataMode, localWriteEnabled, clientId, resumes]);
 
   useEffect(() => {
-    writeWorkspaceJson(clientId, 'interview_records', interviewRecords);
-  }, [clientId, interviewRecords]);
+    persistLocal('active_resume_id', activeResumeId);
+  }, [dataMode, localWriteEnabled, clientId, activeResumeId]);
+
+  useEffect(() => {
+    persistLocal('exemplars', exemplars);
+  }, [dataMode, localWriteEnabled, clientId, exemplars]);
+
+  useEffect(() => {
+    persistLocal('collections', skills);
+  }, [dataMode, localWriteEnabled, clientId, skills]);
+
+  useEffect(() => {
+    persistLocal('interview_records', interviewRecords);
+  }, [dataMode, localWriteEnabled, clientId, interviewRecords]);
+
+  useEffect(() => {
+    persistLocal('mistakes', mistakes);
+  }, [dataMode, localWriteEnabled, clientId, mistakes]);
+
+  useEffect(() => {
+    persistLocal('copilot_sessions', copilotSessions);
+  }, [dataMode, localWriteEnabled, clientId, copilotSessions]);
+
+  useEffect(() => {
+    if (activeCopilotSession?.id) {
+      persistLocal('active_copilot_session_id', activeCopilotSession.id);
+    }
+  }, [dataMode, localWriteEnabled, clientId, activeCopilotSession?.id]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -281,15 +441,142 @@ export function App() {
     window.history.replaceState({}, '', url.toString());
   }, [activeTab]);
 
-  // 后端在线时自动拉取真实数据（含 241 条八股种子与持久化简历）；离线时保持本地展示模式兜底
+  /* ------------------------------------------------------------------ 数据面水合 */
+
+  /** 把示例快照灌入各状态：只做展示层水合，不写本机分区 */
+  const applySnapshot = (snap: DemoSnapshotData) => {
+    setSnapshot(snap);
+    setPersona({ ...snap.persona });
+    setResumes(structuredClone(snap.resumes));
+    setActiveResumeId(snap.activeResumeId);
+    setExemplars([...snap.exemplars]);
+    setSkills(structuredClone(snap.skills));
+    setInterviewRecords(structuredClone(snap.interviewRecords));
+    setMistakes(snap.mistakes.map((item) => ({ ...item })));
+    setCopilotSessions(structuredClone(snap.copilotSessions));
+    setActiveCopilotSessionId(snap.activeCopilotSessionId);
+    // 目标 JD 资产不入快照导出，示例模式直接挂内置种子 JD 并默认选中第一条
+    const demoJds = structuredClone(INITIAL_TARGET_JDS);
+    setTargetJds(demoJds);
+    setActiveJdId(demoJds[0]?.id ?? '');
+    setAdHocJdText('');
+    // 示例记录只读：进行中的面试不重放，复盘批改与错题本展示已归档场次
+    setInterviewSession(null);
+    setInterviewQuestions([]);
+    setInterviewRunning(false);
+    setAnalysisProgress(null);
+    setAnalyzing(false);
+  };
+
+  const loadDemoSnapshot = async () => {
+    setSnapshotFailed(false);
+    try {
+      applySnapshot(await ensureDemoSnapshot());
+      return true;
+    } catch {
+      setSnapshotFailed(true);
+      return false;
+    }
+  };
+
+  /** 切回「使用」模式：本机分区秒开，服务端数据随后由同一水合接口覆盖最新态 */
+  const hydrateFromUsage = () => {
+    const local = loadUsageWorkspace(clientId);
+    setPersona(local.persona);
+    setResumes(local.resumes);
+    setActiveResumeId(local.activeResumeId);
+    setExemplars(local.exemplars);
+    setSkills(local.skills);
+    setInterviewRecords(local.interviewRecords);
+    setMistakes(local.mistakes);
+    setCopilotSessions(local.copilotSessions);
+    setActiveCopilotSessionId(local.activeCopilotSessionId);
+    // 清掉示例模式的种子 JD，避免切回使用模式后在后端数据到达前串到本机分区
+    setTargetJds([]);
+    setActiveJdId('');
+    setSnapshot(null);
+  };
+
+  /* ------------------------------------------------------------- 示例 / 使用 切换 */
+
+  useEffect(() => {
+    if (!modeNotice) return;
+    const timer = window.setTimeout(() => setModeNotice(null), 2800);
+    return () => window.clearTimeout(timer);
+  }, [modeNotice]);
+
+  const isDemoReadOnly = dataMode === 'demo';
+  const notifyDemoReadOnly = () => {
+    setModeNotice('示例模式仅支持浏览，点击右上角指纹切到使用模式即可编辑');
+  };
+  const guardWrite = <T extends unknown[]>(fn: (...args: T) => void) => (...args: T) => {
+    if (isDemoReadOnly) {
+      notifyDemoReadOnly();
+      return;
+    }
+    fn(...args);
+  };
+
+  /** 指纹按钮：暗态=示例记录（内置只读快照）；亮起=我的使用记录（本机与服务端分区） */
+  const handleToggleDataMode = () => {
+    const next: WorkspaceDataMode = dataMode === 'demo' ? 'usage' : 'demo';
+    writeDataMode(next);
+    setActiveDataClientId(next === 'demo' ? DEMO_DATA_CLIENT_ID : clientId);
+    // 切换过程中先关闭本地写入，水合完成再放开，避免把示例快照落进用户分区
+    setLocalWriteEnabled(false);
+    setDataMode(next);
+    setModeNotice(
+      next === 'demo'
+        ? '当前是示例模式 · 内置示例记录，改动不影响你的真实数据'
+        : '当前是使用模式 · 你的真实记录，改动写入本机与服务端分区',
+    );
+  };
+
+  /** 示例记录被改乱后回到初始快照：重新灌入内置记录 */
+  const handleResetDemoData = () => {
+    void loadDemoSnapshot();
+    setModeNotice('示例记录已重置为内置快照');
+  };
+
+  // 示例模式只灌入内置快照；「使用」模式先读本机分区再拉服务端最新态，后端离线时保持本地兜底
   useEffect(() => {
     let cancelled = false;
     void (async () => {
+      if (dataMode === 'demo') {
+        setActiveDataClientId(DEMO_DATA_CLIENT_ID);
+        if (!(await loadDemoSnapshot()) || cancelled) return;
+        setLocalWriteEnabled(true);
+        const demoInfo = await probeBackendInfo();
+        backendLiveRef.current = demoInfo.live;
+        if (cancelled) return;
+        setBackendInfo(demoInfo);
+        // 八股切片走服务端 public 分区：只读、不含用户数据，让示例题库与真实题量一致
+        if (!demoInfo.live) {
+          setAssetNote('后端接口未连通：题库暂显示内置示例切片；请确认已登录并通过正式部署地址访问');
+          return;
+        }
+        try {
+          const baguRes = await api.knowledge.listBagu({ limit: 300 });
+          if (!cancelled && baguRes.items.length > 0) setBaguChunks(baguRes.items);
+        } catch {
+          // 拉取失败保留内置切片
+          if (!cancelled) setAssetNote('题库接口请求失败：暂显示内置示例切片，请刷新重试');
+        }
+        return;
+      }
+
+      setActiveDataClientId(clientId);
+      hydrateFromUsage();
+      setLocalWriteEnabled(true);
+
       const info = await probeBackendInfo();
       backendLiveRef.current = info.live;
       if (cancelled) return;
       setBackendInfo(info);
-      if (!info.live) return;
+      if (!info.live) {
+        setAssetNote('后端接口未连通：知识库暂显示内置示例切片；请确认已登录并通过正式部署地址访问（本地/工作台预览不连接线上后端）');
+        return;
+      }
 
       const [pRes, baguRes, exRes, skillRes, jdRes, mkRes, resumesRes, interviewsRes] = await Promise.allSettled([
         api.persona.get(),
@@ -308,6 +595,8 @@ export function App() {
       }
       if (baguRes.status === 'fulfilled' && baguRes.value.items.length > 0) {
         setBaguChunks(baguRes.value.items);
+      } else {
+        setAssetNote('题库接口未返回题目：当前显示内置示例切片，请刷新页面重试');
       }
       if (exRes.status === 'fulfilled' && exRes.value.items.length > 0) {
         setExemplars(exRes.value.items);
@@ -433,7 +722,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [clientId]);
+  }, [clientId, dataMode, hydrationNonce]);
 
   const handleUpdatePersona = (next: UserPersona) => {
     setPersona(next);
@@ -452,18 +741,6 @@ export function App() {
   const canUseApi = (stage: ModelStageKey = 'default'): boolean =>
     backendInfo.live && (backendInfo.llmMode === 'real' || hasStageApiConfigured(modelConfig, stage));
 
-  const runMode: AppRunMode = useMemo(() => {
-    if (!backendInfo.live) return 'demo';
-    if (backendInfo.llmMode === 'real') return 'usage';
-    const hasAnyKey =
-      hasStageApiConfigured(modelConfig, 'default') ||
-      hasStageApiConfigured(modelConfig, 'resume_analysis') ||
-      hasStageApiConfigured(modelConfig, 'interviewer') ||
-      hasStageApiConfigured(modelConfig, 'evaluator') ||
-      hasStageApiConfigured(modelConfig, 'copilot');
-    return hasAnyKey ? 'usage' : 'demo';
-  }, [backendInfo, modelConfig]);
-
   const handleSaveModelLibrary = (next: ModelProfileLibrary) => {
     setModelLibrary(next);
     writeModelLibraryRaw(JSON.stringify(next));
@@ -479,7 +756,7 @@ export function App() {
   };
 
   const activeResume = useMemo(
-    () => resumes.find((r) => r.id === activeResumeId) ?? resumes[0],
+    () => resumes.find((r) => r.id === activeResumeId) ?? resumes[0] ?? EMPTY_RESUME_FALLBACK,
     [resumes, activeResumeId],
   );
   const versions = activeResume.versions;
@@ -603,11 +880,10 @@ export function App() {
   };
 
   const handleDeleteResume = (resumeId: string) => {
-    if (resumes.length <= 1) return;
     setResumes((prev) => {
       const next = prev.filter((doc) => doc.id !== resumeId);
-      if (resumeId === activeResumeId && next[0]) {
-        setActiveResumeId(next[0].id);
+      if (resumeId === activeResumeId) {
+        setActiveResumeId(next[0]?.id ?? '');
       }
       return next;
     });
@@ -618,9 +894,54 @@ export function App() {
     }
   };
 
+  const handleSaveAsNewVersion = () => {
+    const nextNo = Math.max(...versions.map((v) => v.versionNo), 0) + 1;
+    let snap: Omit<VersionAnalysisSnapshot, 'versionId'> | undefined;
+    if (currentAnalysis) {
+      const { versionId: _omit, ...restSnapshot } = currentAnalysis;
+      snap = { ...restSnapshot, analysisNote: `已将当前内容保存为 v${nextNo}` };
+    }
+    appendVersion(
+      structuredClone(activeVersion.modules),
+      '保存',
+      `基于 v${activeVersion.versionNo} 保存为新版本 v${nextNo}`,
+      snap,
+    );
+  };
+
   const handleSelectVersion = (versionId: string) => {
     updateResumeById(activeResume.id, (doc) => ({ ...doc, activeVersionId: versionId }));
     setAssistantDraft(null);
+  };
+
+  const handleDeleteVersion = (versionId: string) => {
+    const targetDoc = activeResume;
+    if (targetDoc.versions.length <= 1) return;
+    const targetIdx = targetDoc.versions.findIndex((v) => v.id === versionId);
+    if (targetIdx < 0) return;
+
+    const remaining = targetDoc.versions.filter((v) => v.id !== versionId);
+    const nextActiveId =
+      targetDoc.activeVersionId === versionId
+        ? remaining[Math.max(0, targetIdx - 1)]?.id ?? remaining[remaining.length - 1].id
+        : targetDoc.activeVersionId;
+
+    updateResumeById(targetDoc.id, (doc) => {
+      const nextAnalysis = { ...doc.analysisByVersion };
+      delete nextAnalysis[versionId];
+      return {
+        ...doc,
+        updatedAt: '刚刚',
+        activeVersionId: nextActiveId,
+        versions: doc.versions.filter((v) => v.id !== versionId),
+        analysisByVersion: nextAnalysis,
+      };
+    });
+    setAssistantDraft(null);
+
+    if (backendLiveRef.current && targetDoc.id !== 'res-default' && versionId !== 'ver-1' && versionId !== 'ver-2') {
+      void api.resumes.deleteVersion(targetDoc.id, versionId).catch(() => undefined);
+    }
   };
 
   /** 六模块字段是唯一真源：结构变更后单向重算 content_md 渲染产物，并防抖同步到后端 */
@@ -850,17 +1171,344 @@ export function App() {
     }
   };
 
-  /** 双阶分析：使用模式并发调后端宏观+单块真 LLM，展示模式走本地规则演示引擎 */
+  const applyCopilotDiffProposals = (
+    modules: ResumeModules,
+    items: Array<{ proposal: CopilotResumeDiffProposal; value: string }>,
+  ): ResumeModules => {
+    const next: ResumeModules = {
+      schemaVersion: modules.schemaVersion,
+      modules: modules.modules.map((m) => ({
+        ...m,
+        entries: m.entries.map((e) => ({ ...e, fields: { ...e.fields } })),
+      })),
+    };
+    // 先处理原地替换（bulletIndex >= 0 或整字段），再处理末尾追加（bulletIndex === -1）
+    const ordered = [...items].sort((a, b) => {
+      const aAppend = a.proposal.bulletIndex === -1 ? 1 : 0;
+      const bAppend = b.proposal.bulletIndex === -1 ? 1 : 0;
+      return aAppend - bAppend;
+    });
+
+    for (const { proposal, value } of ordered) {
+      for (const mod of next.modules) {
+        const entry = mod.entries.find((e) => e.id === proposal.itemId);
+        if (!entry) continue;
+        if (typeof proposal.bulletIndex === 'number') {
+          const bullets = parseBulletItems(entry.fields[proposal.fieldKey]);
+          const cleanLine = value.replace(/^[-•*]\s*/, '').trim();
+          if (proposal.bulletIndex === -1) {
+            if (cleanLine) bullets.push(cleanLine);
+          } else if (proposal.bulletIndex >= 0 && proposal.bulletIndex < bullets.length) {
+            bullets[proposal.bulletIndex] = cleanLine;
+          } else if (cleanLine) {
+            bullets.push(cleanLine);
+          }
+          entry.fields[proposal.fieldKey] = bullets.join('\n');
+        } else {
+          entry.fields[proposal.fieldKey] = value;
+        }
+        break;
+      }
+    }
+    return normalizeModules(next);
+  };
+
+  const handleAcceptCopilotDiff = (
+    sessionId: string,
+    messageId: string,
+    proposalId: string,
+    editedValue?: string,
+  ) => {
+    const session = copilotSessions.find((s) => s.id === sessionId);
+    const msg = session?.messages.find((m) => m.id === messageId);
+    const proposal = msg?.diffProposals?.find((p) => p.id === proposalId);
+    const currentVer = activeVersion;
+    if (!proposal || !currentVer || proposal.status === 'rejected') return;
+
+    const finalValue = editedValue !== undefined ? editedValue : proposal.suggestedValue;
+    const isEdited = editedValue !== undefined && editedValue.trim() !== proposal.suggestedValue.trim();
+    const nextModules = applyCopilotDiffProposals(currentVer.modules, [{ proposal, value: finalValue }]);
+    if (renderResumeContentMd(nextModules) === currentVer.contentMd) {
+      updateCopilotSession(sessionId, (s) => ({
+        ...s,
+        messages: s.messages.map((m) =>
+          m.id !== messageId
+            ? m
+            : {
+                ...m,
+                diffProposals: m.diffProposals?.map((p) =>
+                  p.id === proposalId ? { ...p, status: isEdited ? 'edited' : 'accepted', editedValue: finalValue } : p,
+                ),
+              },
+        ),
+      }));
+      return;
+    }
+
+    const opId = sessionOpId('copilot-diff', proposalId, currentVer.id);
+    if (!claimOp(opId)) return;
+
+    const targetSuffix =
+      proposal.bulletIndex === -1
+        ? '新增亮点'
+        : typeof proposal.bulletIndex === 'number'
+          ? `亮点 #${proposal.bulletIndex + 1}`
+          : proposal.fieldLabel;
+    const actionLabel = isEdited ? '助手微调采纳' : '助手采纳修改';
+
+    appendVersion(
+      nextModules,
+      actionLabel,
+      `${actionLabel}：${proposal.moduleLabel} / ${proposal.itemTitle}（${targetSuffix}）`,
+      currentAnalysis
+        ? {
+            analyzedJdId: currentAnalysis.analyzedJdId,
+            analyzedJdTitle: currentAnalysis.analyzedJdTitle,
+            analyzedAt: currentAnalysis.analyzedAt,
+            suggestions,
+          }
+        : undefined,
+      opId,
+    );
+
+    updateCopilotSession(sessionId, (s) => ({
+      ...s,
+      messages: s.messages.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              diffProposals: m.diffProposals?.map((p) =>
+                p.id === proposalId ? { ...p, status: isEdited ? 'edited' : 'accepted', editedValue: finalValue } : p,
+              ),
+            },
+      ),
+    }));
+  };
+
+  const handleAcceptAllCopilotDiffs = (sessionId: string, messageId: string) => {
+    const session = copilotSessions.find((s) => s.id === sessionId);
+    const msg = session?.messages.find((m) => m.id === messageId);
+    const pending = (msg?.diffProposals ?? []).filter((p) => p.status === 'pending');
+    const currentVer = activeVersion;
+    if (pending.length === 0 || !currentVer) return;
+
+    const nextModules = applyCopilotDiffProposals(
+      currentVer.modules,
+      pending.map((proposal) => ({ proposal, value: proposal.suggestedValue })),
+    );
+    if (renderResumeContentMd(nextModules) !== currentVer.contentMd) {
+      const opId = sessionOpId('copilot-diff-all', messageId, currentVer.id);
+      if (!claimOp(opId)) return;
+      appendVersion(
+        nextModules,
+        '助手批量采纳',
+        `助手批量采纳：共 ${pending.length} 处简历修改`,
+        currentAnalysis
+          ? {
+              analyzedJdId: currentAnalysis.analyzedJdId,
+              analyzedJdTitle: currentAnalysis.analyzedJdTitle,
+              analyzedAt: currentAnalysis.analyzedAt,
+              suggestions,
+            }
+          : undefined,
+        opId,
+      );
+    }
+
+    const acceptedIds = new Set(pending.map((p) => p.id));
+    updateCopilotSession(sessionId, (s) => ({
+      ...s,
+      messages: s.messages.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              diffProposals: m.diffProposals?.map((p) =>
+                acceptedIds.has(p.id) ? { ...p, status: 'accepted' } : p,
+              ),
+            },
+      ),
+    }));
+  };
+
+  const handleRejectCopilotDiff = (sessionId: string, messageId: string, proposalId: string) => {
+    updateCopilotSession(sessionId, (s) => ({
+      ...s,
+      messages: s.messages.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              diffProposals: m.diffProposals?.map((p) =>
+                p.id === proposalId ? { ...p, status: 'rejected' } : p,
+              ),
+            },
+      ),
+    }));
+  };
+
+  const updateAnalysisStep = (
+    stepId: string,
+    patch: Partial<AnalysisStepItem> | ((prev: AnalysisStepItem) => AnalysisStepItem),
+  ) => {
+    setAnalysisProgress((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        steps: prev.steps.map((s) =>
+          s.id === stepId ? (typeof patch === 'function' ? patch(s) : { ...s, ...patch }) : s,
+        ),
+      };
+    });
+  };
+
+  const handleCancelAnalysis = () => {
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
+    setAnalysisProgress((prev) =>
+      prev
+        ? {
+            ...prev,
+            running: false,
+            cancelled: true,
+            steps: prev.steps.map((s) =>
+              s.status === 'pending' || s.status === 'running'
+                ? {
+                    ...s,
+                    status: 'skipped',
+                    durationMs: s.startedAt ? Math.max(1, Date.now() - s.startedAt) : s.durationMs,
+                    detail: '已取消',
+                  }
+                : s,
+            ),
+          }
+        : null,
+    );
+    setAnalyzing(false);
+  };
+
+  const handleRetryAnalysisStep = (stepId: string) => {
+    const ctx = lastAnalysisCtxRef.current;
+    if (!ctx || !analysisProgress) return;
+    const step = analysisProgress.steps.find((s) => s.id === stepId);
+    if (!step || step.status === 'running') return;
+
+    const startedAt = Date.now();
+    updateAnalysisStep(stepId, { status: 'running', startedAt, durationMs: undefined, detail: undefined });
+
+    void (async () => {
+      try {
+        if (step.kind === 'global') {
+          const res = await api.resumes.analyzeGlobal(
+            ctx.resumeId,
+            {
+              versionId: ctx.versionId,
+              analysisMode: ctx.mode,
+              jdId: ctx.jdIdParam,
+              targetJdText: ctx.targetJdText,
+            },
+            newOpId('res-global'),
+            modelConfig,
+          );
+          const summary = Array.isArray(res.report?.summary)
+            ? res.report.summary
+                .map((item) => (typeof item?.text === 'string' ? item.text.trim() : ''))
+                .filter(Boolean)
+            : [];
+          updateAnalysisStep(stepId, {
+            status: 'done',
+            durationMs: Math.max(1, Date.now() - startedAt),
+            detail: res.model || '完成',
+          });
+          updateResumeById(ctx.resumeId, (doc) => {
+            const cur = doc.analysisByVersion[ctx.versionId];
+            if (!cur) return doc;
+            const nextSnap: VersionAnalysisSnapshot = { ...cur, globalSummary: summary };
+            void api.resumes
+              .updateVersion(ctx.resumeId, ctx.versionId, { lastAnalysisReport: nextSnap })
+              .catch(() => undefined);
+            return { ...doc, analysisByVersion: { ...doc.analysisByVersion, [ctx.versionId]: nextSnap } };
+          });
+        } else if (step.kind === 'section' && step.moduleKey && step.itemId) {
+          const recallHit = ctx.recallMatches[step.itemId];
+          const secRes = await api.resumes.analyzeItem(
+            ctx.resumeId,
+            {
+              versionId: ctx.versionId,
+              moduleKey: step.moduleKey,
+              itemId: step.itemId,
+              analysisMode: ctx.mode,
+              jdId: ctx.jdIdParam,
+              targetJdText: ctx.targetJdText,
+              useExemplarRag: ctx.useExemplarRag,
+              ...(recallHit
+                ? { exemplarIds: recallHit.exemplarIds, exemplarSearchEngine: recallHit.engine }
+                : {}),
+            },
+            newOpId('res-sec'),
+            modelConfig,
+          );
+          const added = Array.isArray(secRes.suggestions) && secRes.suggestions.length > 0
+            ? secRes.suggestions
+            : secRes.suggestion
+              ? [secRes.suggestion]
+              : [];
+          updateAnalysisStep(stepId, {
+            status: 'done',
+            durationMs: Math.max(1, Date.now() - startedAt),
+            suggestionCount: added.length,
+            detail: added.length > 0 ? `${added.length} 条建议` : '无必改项',
+          });
+          if (added.length > 0) {
+            updateResumeById(ctx.resumeId, (doc) => {
+              const cur = doc.analysisByVersion[ctx.versionId];
+              const existing = cur?.suggestions ?? [];
+              const existingIds = new Set(existing.map((s) => s.id));
+              const nextSuggestions = [...existing, ...added.filter((s) => !existingIds.has(s.id))];
+              const nextSnap: VersionAnalysisSnapshot = {
+                ...(cur ?? {
+                  versionId: ctx.versionId,
+                  analyzedJdId: ctx.jdId,
+                  analyzedJdTitle: ctx.jdTitle,
+                  analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+                  engine: 'api',
+                }),
+                suggestions: nextSuggestions,
+              };
+              void api.resumes
+                .updateVersion(ctx.resumeId, ctx.versionId, { lastAnalysisReport: nextSnap })
+                .catch(() => undefined);
+              return { ...doc, analysisByVersion: { ...doc.analysisByVersion, [ctx.versionId]: nextSnap } };
+            });
+          }
+        }
+      } catch (err) {
+        updateAnalysisStep(stepId, {
+          status: 'error',
+          durationMs: Math.max(1, Date.now() - startedAt),
+          detail: err instanceof Error ? err.message : '调用失败',
+        });
+      }
+    })();
+  };
+
+  /** 双阶分析：前置批量向量召回 + 并发宏观/单块真 LLM（边完成边显示），展示模式走本地规则演示引擎 */
   const handleReanalyze = () => {
     const currentVer = activeVersion;
     const targetDoc = activeResume;
     if (!currentVer) return;
+    analysisAbortRef.current?.abort();
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
+
     setAnalyzing(true);
     const jd = activeJd;
     const mode: AnalysisMode = jd ? 'jd_targeted' : 'general';
     const previous = currentAnalysis?.suggestions ?? [];
 
     if (!canUseApi('resume_analysis')) {
+      setAnalysisProgress(null);
       window.setTimeout(() => {
         const fresh = analyzeLocally({
           modules: currentVer.modules,
@@ -896,48 +1544,213 @@ export function App() {
       return;
     }
 
+    // 构建可诊断条目（跳过 basic_info，避免无效往返）
+    const targets: Array<{ moduleKey: string; itemId: string; label: string }> = [];
+    for (const mod of currentVer.modules.modules) {
+      if (!mod.enabled || mod.moduleKey === 'basic_info') continue;
+      const def = getModuleDef(mod.moduleKey);
+      for (const entry of mod.entries) {
+        const hasVal = Object.values(entry.fields).some((v) => String(v ?? '').trim().length > 0);
+        if (!hasVal) continue;
+        const itemName = (
+          entry.fields.name ||
+          entry.fields.company ||
+          entry.fields.school ||
+          entry.fields.group ||
+          entry.title ||
+          ''
+        ).trim();
+        const label = itemName && itemName !== def.label ? `${def.label} · ${itemName.slice(0, 14)}` : def.label;
+        targets.push({ moduleKey: mod.moduleKey, itemId: entry.id, label });
+      }
+    }
+
+    const initialSteps: AnalysisStepItem[] = [
+      { id: 'sync', kind: 'sync', label: '同步简历版本', status: 'running', startedAt: Date.now() },
+      ...(useExemplarRag
+        ? [{ id: 'recall', kind: 'recall' as const, label: '批量召回模范参考', status: 'pending' as const }]
+        : []),
+      { id: 'global', kind: 'global', label: '宏观结构诊断', status: 'pending' },
+      ...targets.map((t) => ({
+        id: `sec:${t.itemId}`,
+        kind: 'section' as const,
+        label: t.label,
+        status: 'pending' as const,
+        moduleKey: t.moduleKey,
+        itemId: t.itemId,
+      })),
+    ];
+
+    setAnalysisProgress({
+      running: true,
+      cancelled: false,
+      versionId: currentVer.id,
+      steps: initialSteps,
+    });
+
     void (async () => {
+      const kept = previous.filter((s) => s.status !== 'pending');
+      const liveSuggestions: DiffSuggestion[] = [...kept];
+      const liveSeenIds = new Set(kept.map((s) => s.id));
+      let liveGlobalSummary: string[] = [];
+      let liveModelLabel = '';
+      let pendingVectorsNotice = '';
+      const errors: string[] = [];
+
+      const publishLiveSnapshot = (
+        resumeId: string,
+        versionId: string,
+        note: string,
+      ): VersionAnalysisSnapshot => {
+        const snapshot: VersionAnalysisSnapshot = {
+          versionId,
+          analyzedJdId: jd?.id ?? '',
+          analyzedJdTitle: jd ? jd.title : '通用基准诊断',
+          analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          suggestions: [...liveSuggestions],
+          analysisNote: note,
+          engine: 'api',
+          globalSummary: liveGlobalSummary,
+        };
+        updateResumeById(resumeId, (doc) => ({
+          ...doc,
+          analysisByVersion: { ...doc.analysisByVersion, [versionId]: snapshot },
+        }));
+        return snapshot;
+      };
+
       try {
+        // Step 1: 同步简历版本
+        const syncStart = Date.now();
         const synced = await ensureResumeOnServer(targetDoc, currentVer.id);
         if (!synced) throw new Error('简历同步后端失败，请检查后端服务状态');
-        // 分析前先把当前表单最新编辑刷入后端，防止防抖尚未完成
         await api.resumes
           .updateVersion(synced.resumeId, synced.versionId, { modules: currentVer.modules })
           .catch(() => undefined);
+        updateAnalysisStep('sync', { status: 'done', durationMs: Math.max(1, Date.now() - syncStart) });
+        if (controller.signal.aborted) return;
 
         const jdIdParam = jd && jd.id !== 'jd:adhoc' ? jd.id : null;
-        const globalPromise = api.resumes.analyzeGlobal(
-          synced.resumeId,
-          {
-            versionId: synced.versionId,
-            analysisMode: mode,
-            jdId: jdIdParam,
-            targetJdText: jd?.contentMd,
-          },
-          newOpId('res-global'),
-          modelConfig,
-        );
 
-        const targets: Array<{ moduleKey: string; itemId: string }> = [];
-        for (const mod of currentVer.modules.modules) {
-          if (!mod.enabled) continue;
-          for (const entry of mod.entries) {
-            const hasVal = Object.values(entry.fields).some((v) => String(v ?? '').trim().length > 0);
-            if (hasVal) targets.push({ moduleKey: mod.moduleKey, itemId: entry.id });
+        // Step 2: 批量模范召回（先一次性批量 embed + 检索，遇到未向量化切片跳过同步并提示用户）
+        let recallMatches: Record<string, { exemplarIds: string[]; engine: 'bm25+vector' | 'bm25' | 'none' }> = {};
+        if (useExemplarRag) {
+          const recallStart = Date.now();
+          updateAnalysisStep('recall', { status: 'running', startedAt: recallStart });
+          try {
+            const recallRes = await api.resumes.recallExemplars(
+              synced.resumeId,
+              {
+                versionId: synced.versionId,
+                items: targets.map((t) => ({ moduleKey: t.moduleKey, itemId: t.itemId })),
+                jdId: jdIdParam,
+                targetJdText: jd?.contentMd,
+              },
+              modelConfig,
+              controller.signal,
+            );
+            recallMatches = recallRes.matches ?? {};
+            if (recallRes.pendingVectors > 0) {
+              pendingVectorsNotice = `模范库有 ${recallRes.pendingVectors} 条切片未向量化，已跳过同步并降级检索（可在知识资产中统一向量化）`;
+            }
+            const engineText = recallRes.engine === 'bm25+vector' ? '双路向量' : recallRes.engine === 'bm25' ? 'BM25' : '无命中';
+            updateAnalysisStep('recall', {
+              status: 'done',
+              durationMs: recallRes.durationMs || Math.max(1, Date.now() - recallStart),
+              detail:
+                recallRes.totalHits > 0
+                  ? `命中 ${recallRes.totalHits} 条 · ${engineText}`
+                  : '无启用模范',
+            });
+            if (pendingVectorsNotice) {
+              setAnalysisProgress((prev) => (prev ? { ...prev, pendingVectorsNotice } : prev));
+            }
+          } catch (err) {
+            if ((err as Error).name === 'AbortError') return;
+            updateAnalysisStep('recall', {
+              status: 'error',
+              durationMs: Math.max(1, Date.now() - recallStart),
+              detail: '已降级 BM25',
+            });
           }
         }
+        if (controller.signal.aborted) return;
 
-        // 并发度 3 逐块调用，规避云端 Function 单次超时
-        const sectionResults: Array<DiffSuggestion | null> = [];
-        const errors: string[] = [];
+        lastAnalysisCtxRef.current = {
+          resumeId: synced.resumeId,
+          versionId: synced.versionId,
+          mode,
+          jdIdParam,
+          jdId: jd?.id ?? '',
+          jdTitle: jd ? jd.title : '通用基准诊断',
+          targetJdText: jd?.contentMd,
+          useExemplarRag,
+          recallMatches,
+        };
+
+        // Step 3: 宏观诊断 + 并发度 3 逐块诊断（边完成边增量展示）
+        const globalStart = Date.now();
+        updateAnalysisStep('global', { status: 'running', startedAt: globalStart });
+        const globalPromise = api.resumes
+          .analyzeGlobal(
+            synced.resumeId,
+            {
+              versionId: synced.versionId,
+              analysisMode: mode,
+              jdId: jdIdParam,
+              targetJdText: jd?.contentMd,
+            },
+            newOpId('res-global'),
+            modelConfig,
+            controller.signal,
+          )
+          .then((res) => {
+            if (res.model) liveModelLabel = `（${res.model}）`;
+            liveGlobalSummary = Array.isArray(res.report?.summary)
+              ? res.report.summary
+                  .map((item) => (typeof item?.text === 'string' ? item.text.trim() : ''))
+                  .filter(Boolean)
+              : [];
+            updateAnalysisStep('global', {
+              status: 'done',
+              durationMs: Math.max(1, Date.now() - globalStart),
+              detail: res.model || '完成',
+            });
+            publishLiveSnapshot(
+              synced.resumeId,
+              synced.versionId,
+              `诊断进行中${liveModelLabel} · 已产出 ${liveSuggestions.length - kept.length} 条建议`,
+            );
+            return res;
+          })
+          .catch((err) => {
+            if ((err as Error).name === 'AbortError') return null;
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(msg);
+            updateAnalysisStep('global', {
+              status: 'error',
+              durationMs: Math.max(1, Date.now() - globalStart),
+              detail: msg,
+            });
+            return null;
+          });
+
         const concurrency = 3;
+        // 重模块优先调度（LPT）：项目经历与实习经历先发，避免最后单条大项目拖尾拉长总耗时
+        const moduleWeight = (key: string) => (key === 'project' ? 0 : key === 'internship' ? 1 : 2);
+        const scheduledTargets = [...targets].sort((a, b) => moduleWeight(a.moduleKey) - moduleWeight(b.moduleKey));
         let cursor = 0;
         const worker = async () => {
-          while (cursor < targets.length) {
+          while (cursor < scheduledTargets.length) {
+            if (controller.signal.aborted) return;
             const idx = cursor;
             cursor += 1;
-            const item = targets[idx];
+            const item = scheduledTargets[idx];
+            const stepId = `sec:${item.itemId}`;
+            const secStart = Date.now();
+            updateAnalysisStep(stepId, { status: 'running', startedAt: secStart });
             try {
+              const recallHit = recallMatches[item.itemId];
               const secRes = await api.resumes.analyzeItem(
                 synced.resumeId,
                 {
@@ -948,69 +1761,89 @@ export function App() {
                   jdId: jdIdParam,
                   targetJdText: jd?.contentMd,
                   useExemplarRag,
+                  ...(recallHit
+                    ? { exemplarIds: recallHit.exemplarIds, exemplarSearchEngine: recallHit.engine }
+                    : {}),
                 },
                 newOpId('res-sec'),
                 modelConfig,
+                controller.signal,
               );
-              sectionResults.push(secRes.suggestion);
+              if (secRes.model && !liveModelLabel) liveModelLabel = `（${secRes.model}）`;
+              const added =
+                Array.isArray(secRes.suggestions) && secRes.suggestions.length > 0
+                  ? secRes.suggestions
+                  : secRes.suggestion
+                    ? [secRes.suggestion]
+                    : [];
+              for (const s of added) {
+                if (s && !liveSeenIds.has(s.id)) {
+                  liveSeenIds.add(s.id);
+                  liveSuggestions.push(s);
+                }
+              }
+              updateAnalysisStep(stepId, {
+                status: 'done',
+                durationMs: Math.max(1, Date.now() - secStart),
+                suggestionCount: added.length,
+                detail: added.length > 0 ? `${added.length} 条建议` : '无必改项',
+              });
+              // 边完成边追加展示到右侧分析面板
+              publishLiveSnapshot(
+                synced.resumeId,
+                synced.versionId,
+                `诊断进行中${liveModelLabel} · 已产出 ${liveSuggestions.length - kept.length} 条建议`,
+              );
             } catch (err) {
-              errors.push(err instanceof Error ? err.message : String(err));
+              if ((err as Error).name === 'AbortError') return;
+              const msg = err instanceof Error ? err.message : String(err);
+              errors.push(msg);
+              updateAnalysisStep(stepId, {
+                status: 'error',
+                durationMs: Math.max(1, Date.now() - secStart),
+                detail: msg,
+              });
             }
           }
         };
 
-        const [globalOutcome] = await Promise.all([
-          globalPromise.catch((err) => {
-            errors.push(err instanceof Error ? err.message : String(err));
-            return null;
-          }),
+        await Promise.all([
+          globalPromise,
           Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, targets.length)) }, () => worker())),
         ]);
 
-        const apiSuggestions = sectionResults.filter((s): s is DiffSuggestion => Boolean(s));
-        const kept = previous.filter((s) => s.status !== 'pending');
-        const keptIds = new Set(kept.map((s) => s.id));
-        const merged = [...kept, ...apiSuggestions.filter((s) => !keptIds.has(s.id))];
+        if (controller.signal.aborted) return;
 
-        const globalSummary = Array.isArray(globalOutcome?.report?.summary)
-          ? globalOutcome.report.summary
-              .map((item) => (typeof item?.text === 'string' ? item.text.trim() : ''))
-              .filter(Boolean)
-          : [];
-        const modelLabel = globalOutcome?.model ? `（${globalOutcome.model}）` : '';
+        const newCount = liveSuggestions.length - kept.length;
         const nextNote =
-          apiSuggestions.length > 0
-            ? `使用模式${modelLabel} · 生成 ${apiSuggestions.length} 条字段级建议${
-                errors.length ? `（另有 ${errors.length} 块调用失败）` : ''
-              }`
+          newCount > 0
+            ? `使用模式${liveModelLabel} · 生成 ${newCount} 条字段级建议${
+                errors.length ? `（另有 ${errors.length} 块调用失败，可在上方单独重试）` : ''
+              }${pendingVectorsNotice ? `；${pendingVectorsNotice}` : ''}`
             : errors.length > 0
               ? `使用模式调用失败：${errors[0]}`
-              : `使用模式${modelLabel} · 当前各模块字段表达良好，暂无必须修改项`;
+              : `使用模式${liveModelLabel} · 当前各模块字段表达良好，暂无必须修改项${
+                  pendingVectorsNotice ? `；${pendingVectorsNotice}` : ''
+                }`;
 
-        const snapshot: VersionAnalysisSnapshot = {
-          versionId: synced.versionId,
-          analyzedJdId: jd?.id ?? '',
-          analyzedJdTitle: jd ? jd.title : '通用基准诊断',
-          analyzedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-          suggestions: merged,
-          analysisNote: nextNote,
-          engine: 'api',
-          globalSummary,
-        };
-        updateResumeById(synced.resumeId, (doc) => ({
-          ...doc,
-          analysisByVersion: { ...doc.analysisByVersion, [synced.versionId]: snapshot },
-        }));
+        const finalSnapshot = publishLiveSnapshot(synced.resumeId, synced.versionId, nextNote);
         await api.resumes
           .updateVersion(synced.resumeId, synced.versionId, {
-            lastAnalysisReport: snapshot,
+            lastAnalysisReport: finalSnapshot,
             analysisMode: mode,
             targetJdText: jd?.contentMd ?? '',
             usedExemplarRag: useExemplarRag,
           })
           .catch(() => undefined);
+
+        setAnalysisProgress((prev) => (prev ? { ...prev, running: false } : prev));
       } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
         const msg = err instanceof Error ? err.message : '诊断请求失败';
+        updateAnalysisStep('sync', (s) =>
+          s.status === 'running' ? { ...s, status: 'error', detail: msg } : s,
+        );
+        setAnalysisProgress((prev) => (prev ? { ...prev, running: false } : prev));
         updateResumeById(targetDoc.id, (doc) => ({
           ...doc,
           analysisByVersion: {
@@ -1029,6 +1862,9 @@ export function App() {
           },
         }));
       } finally {
+        if (analysisAbortRef.current === controller) {
+          analysisAbortRef.current = null;
+        }
         setAnalyzing(false);
       }
     })();
@@ -1083,6 +1919,8 @@ export function App() {
     title,
     scannedPageCount,
     imageDataUrl,
+    visionStructured,
+    preExtractedModules,
   }: ImportPayload) => {
     const role = jobRole || persona.targetRole || 'AI Agent 开发';
     const scanSuffix = scannedPageCount ? `；${scannedPageCount} 页仍待视觉模型转写，当前正文不含该页内容` : '';
@@ -1116,16 +1954,14 @@ export function App() {
         );
       };
 
-      if (canUseApi('resume_analysis')) {
-        void api.resumes
-          .extract(md, modelConfig)
-          .then((res) =>
-            applyImportedVersion(
-              res.modules,
-              res.fallbackToExtras ? '（抽取失败，已整段兜底落入附加信息待归类）' : '（LLM 抽取）',
-            ),
-          )
-          .catch(() => applyImportedVersion(parseMarkdownToModules(md), '（本地规则抽取）'));
+      if (preExtractedModules) {
+        applyImportedVersion(preExtractedModules, '（LLM 结构化预览直出）');
+      } else if (visionStructured) {
+        applyImportedVersion(parseMarkdownToModules(md), '（视觉版面分模块直出）');
+      } else if (canUseApi('resume_analysis')) {
+        // 模型整理在导入预览阶段后台进行；确认过早时先用本地规则入库，避免确认后空等 60 秒
+        applyImportedVersion(parseMarkdownToModules(md), '（本地规则结构化）');
+        setAssetNote('已按本地规则结构化导入；若需模型整理的六大模块，可在导入预览中等待「模型整理完成」后再确认');
       } else {
         applyImportedVersion(parseMarkdownToModules(md));
       }
@@ -1184,16 +2020,13 @@ export function App() {
         }
       };
 
-      if (canUseApi('resume_analysis')) {
-        void api.resumes
-          .extract(md, modelConfig)
-          .then((res) =>
-            createImportedDoc(
-              res.modules,
-              res.fallbackToExtras ? '（抽取失败，已整段兜底落入附加信息）' : '（LLM 抽取）',
-            ),
-          )
-          .catch(() => createImportedDoc(parseMarkdownToModules(md), '（本地规则抽取）'));
+      if (preExtractedModules) {
+        createImportedDoc(preExtractedModules, '（LLM 结构化预览直出）');
+      } else if (visionStructured) {
+        createImportedDoc(parseMarkdownToModules(md), '（视觉版面分模块直出）');
+      } else if (canUseApi('resume_analysis')) {
+        createImportedDoc(parseMarkdownToModules(md), '（本地规则结构化）');
+        setAssetNote('已按本地规则结构化导入；若需模型整理的六大模块，可在导入预览中等待「模型整理完成」后再确认');
       } else {
         createImportedDoc(parseMarkdownToModules(md));
       }
@@ -1412,11 +2245,37 @@ export function App() {
     setAssetNote('已换发新的工作区 ID：历史错题仍按旧 ID 保留，后续写入按新 ID 归属');
   };
 
+  /** 清除本机缓存：只删当前数据分区的本地快照，模型配置与 API Key 原样保留 */
+  const handleResetWorkspaceData = () => {
+    if (!window.confirm('将清除本机保存的简历、知识资产、面试记录与助手对话（模型配置与 API Key 保留），确定继续？')) {
+      return;
+    }
+    for (const ns of [
+      'resumes',
+      'active_resume_id',
+      'exemplars',
+      'collections',
+      'interview_records',
+      'mistakes',
+      'copilot_sessions',
+      'copilot_messages',
+      'active_copilot_session_id',
+      'persona',
+    ]) {
+      removeWorkspaceNamespace(clientId, ns);
+    }
+    clearOpLog();
+    syncedResumeIdsRef.current.clear();
+    setLocalWriteEnabled(false);
+    setHydrationNonce((n) => n + 1);
+    setAssetNote('已清除本机演示缓存，正在回到初始状态（模型配置与 API Key 保留）');
+  };
+
   /** 导出本机演示数据：模型 Key 只导出「是否已存」标记，明文不落文件 */
   const handleExportWorkspace = () => {
     const payload = {
       schema_version: 'offerspec-local-demo/v1',
-      ai_generated_notice: '本导出包包含由 OfferSpec AI 辅助生成的诊断建议、标准答案与批改内容，请核实后使用。',
+      ai_generated_notice: '本导出包包含由 Vernier AI 辅助生成的诊断建议、标准答案与批改内容，请核实后使用。',
       exported_at: new Date().toISOString(),
       client_id: clientId,
       api_keys_stored: hasStoredApiKeys(),
@@ -1433,11 +2292,13 @@ export function App() {
       interview: { mode: interviewMode, session: interviewSession, questions: interviewQuestions },
       interviewRecords,
       mistakes,
+      copilotSessions,
+      activeCopilotSessionId: activeCopilotSession?.id ?? '',
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `offerspec-workspace-${clientId.slice(0, 8)}.json`;
+    a.download = `vernier-workspace-${clientId.slice(0, 8)}.json`;
     a.click();
     // 立即 revoke 会打断部分浏览器尚未开始的下载
     window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
@@ -1547,30 +2408,259 @@ export function App() {
     })();
   };
 
+  const updateCopilotSession = (sessionId: string, updater: (s: CopilotSession) => CopilotSession) => {
+    setCopilotSessions((prev) => prev.map((s) => (s.id === sessionId ? updater(s) : s)));
+  };
+
+  const markCopilotSessionRunning = (sessionId: string, running: boolean) => {
+    setRunningCopilotSessionIds((prev) => {
+      if (running) return prev.includes(sessionId) ? prev : [...prev, sessionId];
+      return prev.filter((id) => id !== sessionId);
+    });
+  };
+
+  const handleNewCopilotSession = () => {
+    const now = Date.now();
+    const created: CopilotSession = {
+      id: `cs-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      title: '新会话',
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+      toolTraces: [],
+    };
+    setCopilotSessions((prev) => [created, ...prev]);
+    setActiveCopilotSessionId(created.id);
+  };
+
+  const handleDeleteCopilotSession = (sessionId: string) => {
+    markCopilotSessionRunning(sessionId, false);
+    setCopilotSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sessionId);
+      if (remaining.length === 0) {
+        const now = Date.now();
+        const fresh: CopilotSession = {
+          id: `cs-${now.toString(36)}`,
+          title: '新会话',
+          createdAt: now,
+          updatedAt: now,
+          messages: [],
+          toolTraces: [],
+        };
+        setActiveCopilotSessionId(fresh.id);
+        return [fresh];
+      }
+      if (activeCopilotSession?.id === sessionId) {
+        setActiveCopilotSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
+  /** 展示模式没有真实网络分片，按帧推进同一条助手消息，使打字机节奏与使用模式的 SSE 一致 */
+  const revealIntoMessage = (sessionId: string, id: string, text: string) => {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      updateCopilotSession(sessionId, (s) => ({
+        ...s,
+        messages: s.messages.map((m) => (m.id === id ? { ...m, content: text, streaming: false } : m)),
+      }));
+      markCopilotSessionRunning(sessionId, false);
+      return;
+    }
+    let pos = 0;
+    const tick = () => {
+      pos = Math.min(text.length, pos + 5);
+      const slice = text.slice(0, pos);
+      const done = pos >= text.length;
+      updateCopilotSession(sessionId, (s) => ({
+        ...s,
+        messages: s.messages.map((m) => (m.id === id ? { ...m, content: slice, streaming: !done } : m)),
+      }));
+      if (!done) {
+        window.setTimeout(tick, 16);
+      } else {
+        markCopilotSessionRunning(sessionId, false);
+      }
+    };
+    tick();
+  };
+
   const handleCopilotSend = (text: string) => {
+    const targetSession = activeCopilotSession;
+    if (!targetSession) return;
+    const targetSessionId = targetSession.id;
     const isStrictLocked = isStrictSessionActive;
     const userMsg: CopilotMessage = { id: `u-${Date.now()}`, role: 'user', content: text };
+    const autoTitle =
+      targetSession.messages.length === 0 || targetSession.title === '新会话'
+        ? text.replace(/\s+/g, ' ').trim().slice(0, 14) || '新会话'
+        : targetSession.title;
 
     if (backendLiveRef.current && (canUseApi('copilot') || isStrictLocked)) {
       const assistantId = `a-${Date.now()}`;
-      setCopilotMessages((prev) => [...prev, userMsg, { id: assistantId, role: 'assistant', content: '' }]);
+      const historyPayload = targetSession.messages
+        .filter((m) => !m.locked && m.content.trim().length > 0)
+        .slice(-8)
+        .map((m) => ({ role: m.role, content: m.content }));
+      updateCopilotSession(targetSessionId, (s) => ({
+        ...s,
+        title: autoTitle,
+        updatedAt: Date.now(),
+        toolTraces: [],
+        messages: [...s.messages, userMsg, { id: assistantId, role: 'assistant', content: '', streaming: true }],
+      }));
+      markCopilotSessionRunning(targetSessionId, true);
       void streamCopilot(
-        { message: text, context: { tab: activeTab, contextLabel, activeJdId, sessionId: interviewSession?.id } },
+        {
+          message: text,
+          history: historyPayload,
+          context: {
+            tab: activeTab,
+            contextLabel,
+            activeResumeId: activeResume.id,
+            activeResumeTitle: activeResume.title,
+            activeVersionId,
+            activeVersionNo: activeVersion.versionNo,
+            activeResumeModules: activeVersion.modules,
+            activeJdId: activeJdId || null,
+            activeJdTitle: activeJd?.title ?? (jdContent.trim() ? '临时目标 JD' : null),
+            activeJdContent: jdContent.trim() ? jdContent.slice(0, 3500) : null,
+            sessionId: interviewSession?.id ?? null,
+            modelBindings: Object.entries(modelConfig).map(([stage, slot]) => ({
+              stage,
+              model: slot.model || '',
+              baseUrl: slot.baseUrl || '',
+              enabledOverride: Boolean(slot.enabledOverride),
+              hasKey: Boolean(slot.apiKey?.trim()),
+            })),
+          },
+        },
         modelConfig,
         {
+          onToolStart: (tool) =>
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) => {
+                if (m.id !== assistantId) return m;
+                const prevTraces = m.toolTraces ?? [];
+                if (prevTraces.some((t) => t.id === tool.id)) return m;
+                const nextTrace: CopilotToolTrace = {
+                  id: tool.id,
+                  name: tool.name,
+                  label: tool.label,
+                  status: 'running',
+                  startedAt: Date.now(),
+                };
+                return { ...m, toolTraces: [...prevTraces, nextTrace] };
+              }),
+            })),
+          onToolEnd: (tool) =>
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) => {
+                if (m.id !== assistantId) return m;
+                return {
+                  ...m,
+                  toolTraces: (m.toolTraces ?? []).map((t) =>
+                    t.id === tool.id
+                      ? {
+                          ...t,
+                          status: tool.ok ? 'done' : 'error',
+                          durationMs: tool.durationMs,
+                          result: tool.result,
+                        }
+                      : t,
+                  ),
+                };
+              }),
+            })),
+          onTool: (tool) =>
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) => {
+                if (m.id !== assistantId) return m;
+                const nextTools = m.toolsUsed?.includes(tool.label)
+                  ? m.toolsUsed
+                  : [...(m.toolsUsed ?? []), tool.label];
+                return { ...m, toolsUsed: nextTools };
+              }),
+            })),
+          onAction: (action) => {
+            if (action.type === 'refresh_mistakes') {
+              void api.mistakes
+                .list()
+                .then((res) => setMistakes(res.items as MistakeItem[]))
+                .catch(() => undefined);
+            } else if (action.type === 'refresh_persona') {
+              void api.persona
+                .get()
+                .then((res) => {
+                  if (res.persona) setPersona(res.persona);
+                })
+                .catch(() => undefined);
+            } else if (action.type === 'refresh_exemplars') {
+              void api.knowledge
+                .listExemplars()
+                .then((res) => setExemplars(res.items))
+                .catch(() => undefined);
+            } else if (action.type === 'propose_resume_diff' && action.detail) {
+              const raw = action.detail as unknown as CopilotResumeDiffProposal;
+              if (raw && typeof raw.id === 'string' && typeof raw.itemId === 'string') {
+                const proposal: CopilotResumeDiffProposal = { ...raw, status: 'pending' };
+                updateCopilotSession(targetSessionId, (s) => ({
+                  ...s,
+                  messages: s.messages.map((m) => {
+                    if (m.id !== assistantId) return m;
+                    const prev = m.diffProposals ?? [];
+                    if (prev.some((p) => p.id === proposal.id)) return m;
+                    return { ...m, diffProposals: [...prev, proposal] };
+                  }),
+                }));
+              }
+            }
+          },
           onDelta: (delta) =>
-            setCopilotMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: `${m.content}${delta}` } : m)),
-            ),
-          onDone: () => undefined,
-          onLocked: (lockedMsg) =>
-            setCopilotMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: lockedMsg, locked: true } : m)),
-            ),
-          onError: (err) =>
-            setCopilotMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: `助手请求失败：${err.message}` } : m)),
-            ),
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              messages: s.messages.map((m) => (m.id === assistantId ? { ...m, content: `${m.content}${delta}` } : m)),
+            })),
+          onDone: () => {
+            markCopilotSessionRunning(targetSessionId, false);
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m)),
+            }));
+          },
+          onLocked: (lockedMsg) => {
+            markCopilotSessionRunning(targetSessionId, false);
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m) =>
+                m.id === assistantId ? { ...m, content: lockedMsg, locked: true, streaming: false } : m,
+              ),
+            }));
+          },
+          onError: (err) => {
+            markCopilotSessionRunning(targetSessionId, false);
+            updateCopilotSession(targetSessionId, (s) => ({
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      content: `助手请求失败：${err.message}`,
+                      streaming: false,
+                      toolTraces: m.toolTraces?.map((t) =>
+                        t.status === 'running' ? { ...t, status: 'error', result: err.message } : t,
+                      ),
+                    }
+                  : m,
+              ),
+            }));
+          },
         },
         { interviewMode: isStrictLocked ? 'strict' : 'practice' },
       );
@@ -1607,7 +2697,25 @@ export function App() {
       };
     }
 
-    setCopilotMessages((prev) => [...prev, userMsg, reply]);
+    /** 考场锁态回执需要立刻可读，不做逐字揭示 */
+    if (reply.locked) {
+      updateCopilotSession(targetSessionId, (s) => ({
+        ...s,
+        title: autoTitle,
+        updatedAt: Date.now(),
+        messages: [...s.messages, userMsg, reply],
+      }));
+      return;
+    }
+    markCopilotSessionRunning(targetSessionId, true);
+    updateCopilotSession(targetSessionId, (s) => ({
+      ...s,
+      title: autoTitle,
+      updatedAt: Date.now(),
+      toolTraces: [],
+      messages: [...s.messages, userMsg, { ...reply, content: '', streaming: true }],
+    }));
+    revealIntoMessage(targetSessionId, reply.id, reply.content);
   };
 
   const contextLabel =
@@ -1664,6 +2772,29 @@ export function App() {
     }
   }, [importModalState.target]);
 
+  // 示例快照灌入前只渲染占位外壳，避免先闪出本机真实数据
+  if (dataMode === 'demo' && !snapshot) {
+    return (
+      <div className="app-shell demo-boot-shell">
+        {snapshotFailed ? (
+          <div className="demo-boot-box">
+            <p className="demo-boot-text">示例记录载入失败，可能是本机构建缺少内置快照。</p>
+            <div className="demo-boot-actions">
+              <button type="button" className="btn btn-ghost" onClick={() => void loadDemoSnapshot()}>
+                重试
+              </button>
+              <button type="button" className="btn btn-primary" onClick={handleToggleDataMode}>
+                切到使用模式
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="demo-boot-text">正在载入示例记录…</p>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className="app-shell"
@@ -1680,13 +2811,16 @@ export function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         persona={persona}
-        onUpdatePersona={handleUpdatePersona}
+        onUpdatePersona={guardWrite(handleUpdatePersona)}
         mistakeCount={mistakes.filter((m) => m.masteryStatus === 'unmastered').length}
         clientId={clientId}
         onResetClientId={handleResetClientId}
         onExportWorkspace={handleExportWorkspace}
+        onResetWorkspaceData={handleResetWorkspaceData}
         onOpenModelConfig={() => setModelModalOpen(true)}
-        runMode={runMode}
+        dataMode={dataMode}
+        onToggleDataMode={handleToggleDataMode}
+        onResetDemoData={handleResetDemoData}
       />
 
       <div className="body-grid is-copilot-floating">
@@ -1697,33 +2831,38 @@ export function App() {
               resumes={resumes}
               activeResume={activeResume}
               onSelectResume={handleSelectResume}
-              onCreateBlankResume={handleCreateBlankResume}
-              onImportNewResume={() => setImportModalState({ open: true, target: '新简历' })}
-              onRenameResume={handleRenameResume}
-              onDeleteResume={handleDeleteResume}
+              onCreateBlankResume={guardWrite(handleCreateBlankResume)}
+              onImportNewResume={guardWrite(() => setImportModalState({ open: true, target: '新简历' }))}
+              onRenameResume={guardWrite(handleRenameResume)}
+              onDeleteResume={guardWrite(handleDeleteResume)}
               versions={versions}
               activeVersionId={activeVersionId}
               onSelectVersion={handleSelectVersion}
-              onUpdateActiveModules={handleUpdateActiveModules}
+              onDeleteVersion={guardWrite(handleDeleteVersion)}
+              onUpdateActiveModules={guardWrite(handleUpdateActiveModules)}
               analysisSnapshot={currentAnalysis}
               suggestions={suggestions}
               analysisMode={analysisMode}
               useExemplarRag={useExemplarRag}
-              onChangeUseExemplarRag={setUseExemplarRag}
-              onReanalyze={handleReanalyze}
+              onChangeUseExemplarRag={guardWrite(setUseExemplarRag)}
+              onReanalyze={guardWrite(handleReanalyze)}
               analyzing={analyzing}
+              analysisProgress={analysisProgress}
+              onCancelAnalysis={handleCancelAnalysis}
+              onRetryAnalysisStep={guardWrite(handleRetryAnalysisStep)}
+              onDismissAnalysisProgress={() => setAnalysisProgress(null)}
               analysisNote={analysisNote}
-              onApplySuggestion={handleApplySuggestion}
-              onRejectSuggestion={handleRejectSuggestion}
+              onApplySuggestion={guardWrite(handleApplySuggestion)}
+              onRejectSuggestion={guardWrite(handleRejectSuggestion)}
               targetJds={targetJds}
               activeJdId={activeJdId}
               activeJd={activeJd}
               jdContent={jdContent}
-              onSelectJdPreset={handleSelectJdPreset}
-              onChangeJdContent={handleChangeWorkspaceJdContent}
-              onClearJd={handleClearWorkspaceJd}
-              onSaveAdhocJd={handleSaveAdhocJd}
-              onOpenImportVersion={() => setImportModalState({ open: true, target: '个人简历' })}
+              onSelectJdPreset={guardWrite(handleSelectJdPreset)}
+              onChangeJdContent={guardWrite(handleChangeWorkspaceJdContent)}
+              onClearJd={guardWrite(handleClearWorkspaceJd)}
+              onSaveAdhocJd={guardWrite(handleSaveAdhocJd)}
+              onSaveAsNewVersion={guardWrite(handleSaveAsNewVersion)}
               assistantDraft={assistantDraft}
             />
           ) : null}
@@ -1731,7 +2870,7 @@ export function App() {
           {activeTab === 'knowledge' ? (
             <KnowledgeCenterPage
               exemplars={exemplars}
-              onToggleExemplarDoc={(docId, nextEnabled) => {
+              onToggleExemplarDoc={guardWrite((docId, nextEnabled) => {
                 setExemplars((prev) =>
                   prev.map((e) => (belongsToExemplarDoc(e, docId) ? { ...e, isEnabled: nextEnabled } : e)),
                 );
@@ -1740,47 +2879,58 @@ export function App() {
                     .toggleExemplar(docId, nextEnabled, newOpId('ex-toggle'))
                     .catch(() => undefined);
                 }
-              }}
-              onDeleteExemplarDoc={(docId) => {
+              })}
+              onDeleteExemplarDoc={guardWrite((docId) => {
                 setExemplars((prev) => prev.filter((e) => !belongsToExemplarDoc(e, docId)));
                 if (backendLiveRef.current && !docId.startsWith('legacy:')) {
                   void api.knowledge.deleteExemplar(docId).catch(() => undefined);
                 }
-              }}
+              })}
               skills={skills}
               defaultJobRole={persona.targetRole || 'AI Agent 开发'}
-              onCreateCollection={handleCreateCollection}
-              onUpdateCollection={handleUpdateCollection}
-              onDeleteCollection={handleDeleteCollection}
-              onImportPostToCollection={(collectionId) =>
-                setImportModalState({ open: true, target: '大厂面经', collectionId })
-              }
-              onLaunchSkillInterview={(collectionId) => {
+              onCreateCollection={(input) => {
+                if (isDemoReadOnly) {
+                  notifyDemoReadOnly();
+                  return '';
+                }
+                return handleCreateCollection(input);
+              }}
+              onUpdateCollection={guardWrite(handleUpdateCollection)}
+              onDeleteCollection={guardWrite(handleDeleteCollection)}
+              onImportPostToCollection={guardWrite((collectionId) =>
+                setImportModalState({ open: true, target: '大厂面经', collectionId }),
+              )}
+              onLaunchSkillInterview={guardWrite((collectionId) => {
                 setLaunchPreset({
                   sourceMode: 'skill_project',
                   skillId: collectionId,
                   nonce: Date.now(),
                 });
                 setActiveTab('interview');
-              }}
-              onLaunchOriginalPractice={(collectionId) => {
+              })}
+              onLaunchOriginalPractice={guardWrite((postId) => {
                 setLaunchPreset({
                   sourceMode: 'original_questions',
-                  collectionId,
+                  postId,
                   nonce: Date.now(),
                 });
                 setActiveTab('interview');
-              }}
+              })}
               baguChunks={baguChunks}
               targetJds={targetJds}
               activeJdId={activeJdId}
               onSelectJd={setActiveJdId}
-              onUpdateJdContent={handleUpdateJdContent}
-              onDeleteJd={handleDeleteJd}
+              onUpdateJdContent={guardWrite(handleUpdateJdContent)}
+              onDeleteJd={guardWrite(handleDeleteJd)}
               assetNote={assetNote}
-              onOpenImportAsset={(assetType) => setImportModalState({ open: true, target: assetType })}
+              onOpenImportAsset={guardWrite((assetType) => setImportModalState({ open: true, target: assetType }))}
               backendLive={backendInfo.live}
               canUseSkillApi={canUseApi('resume_analysis')}
+              canUseEmbeddingApi={canUseApi('embedding')}
+              embeddingSyncing={embeddingSyncing}
+              embeddingProgressLabel={embeddingProgressLabel}
+              onSyncEmbeddings={guardWrite((scope) => handleSyncKnowledgeEmbeddings(scope ?? 'all', false))}
+              onOpenModelConfig={() => setModelModalOpen(true)}
               modelConfig={modelConfig}
             />
           ) : null}
@@ -1793,16 +2943,16 @@ export function App() {
               targetJd={activeJd}
               jobRole={activeJd?.jobRole ?? persona.targetRole}
               mode={interviewMode}
-              onChangeMode={setInterviewMode}
+              onChangeMode={guardWrite(setInterviewMode)}
               running={interviewRunning}
-              onSetRunning={setInterviewRunning}
+              onSetRunning={guardWrite(setInterviewRunning)}
               questions={interviewQuestions}
-              onUpdateQuestions={setInterviewQuestions}
+              onUpdateQuestions={guardWrite(setInterviewQuestions)}
               session={interviewSession}
-              onStartSession={setInterviewSession}
-              onSessionStatus={(status) =>
-                setInterviewSession((prev) => (prev ? { ...prev, status } : prev))
-              }
+              onStartSession={guardWrite(setInterviewSession)}
+              onSessionStatus={guardWrite((status) =>
+                setInterviewSession((prev) => (prev ? { ...prev, status } : prev)),
+              )}
               launchPreset={launchPreset}
               onOpenKnowledge={() => setActiveTab('knowledge')}
               backendLive={backendInfo.live}
@@ -1810,10 +2960,11 @@ export function App() {
               useEvaluatorApi={canUseApi('evaluator')}
               modelConfig={modelConfig}
               ensureResumeVersionOnServer={async (verId) => {
+                if (isDemoReadOnly) return verId;
                 const synced = await ensureResumeOnServer(activeResume, verId);
                 return synced ? synced.versionId : verId;
               }}
-              onFinishInterview={(record) => {
+              onFinishInterview={guardWrite((record) => {
                 setInterviewSession(record.session);
                 setInterviewQuestions(record.questions);
                 setInterviewRecords((prev) => [
@@ -1823,7 +2974,7 @@ export function App() {
                 setActiveRecordId(record.session.id);
                 setInterviewRunning(false);
                 setActiveTab('evaluation');
-              }}
+              })}
             />
           ) : null}
 
@@ -1832,7 +2983,7 @@ export function App() {
               records={interviewRecords}
               activeRecordId={activeRecordId}
               onSelectRecord={setActiveRecordId}
-              onDeleteRecord={(sessionId) => {
+              onDeleteRecord={guardWrite((sessionId) => {
                 const target = interviewRecords.find((r) => r.session.id === sessionId);
                 setInterviewRecords((prev) => {
                   const next = prev.filter((r) => r.session.id !== sessionId);
@@ -1842,17 +2993,17 @@ export function App() {
                 if (backendLiveRef.current && target?.session.backedByServer) {
                   void api.interviews.remove(sessionId).catch(() => undefined);
                 }
-              }}
+              })}
               questions={interviewQuestions}
               baguChunks={baguChunks}
               session={interviewSession}
               existingMistakeQuestionTitles={mistakes.map((m) => m.mainQuestion)}
-              onCommitMistakes={handleCommitMistakes}
-              onAskCopilotQuestion={(title) => {
+              onCommitMistakes={guardWrite(handleCommitMistakes)}
+              onAskCopilotQuestion={guardWrite((title) => {
                 openCopilotPinned();
                 handleCopilotSend(`请针对这道复盘题再讲透底层原理：${title}`);
-              }}
-              onResumeEvaluation={handleResumeEvaluation}
+              })}
+              onResumeEvaluation={guardWrite(handleResumeEvaluation)}
               resumingEvaluation={resumingEval}
             />
           ) : null}
@@ -1861,7 +3012,7 @@ export function App() {
             <MistakeBookPage
               mistakes={mistakes}
               baguChunks={baguChunks}
-              onToggleMastery={(id) => {
+              onToggleMastery={guardWrite((id) => {
                 const target = mistakes.find((m) => m.id === id);
                 const nextStatus = target?.masteryStatus === 'mastered' ? 'unmastered' : 'mastered';
                 setMistakes((prev) =>
@@ -1870,17 +3021,17 @@ export function App() {
                 if (backendLiveRef.current) {
                   void api.mistakes.updateMastery(id, nextStatus, newOpId('mk-mastery')).catch(() => undefined);
                 }
-              }}
-              onRemoveMistake={(id) => {
+              })}
+              onRemoveMistake={guardWrite((id) => {
                 setMistakes((prev) => prev.filter((m) => m.id !== id));
                 if (backendLiveRef.current) {
                   void api.mistakes.remove(id, newOpId('mk-del')).catch(() => undefined);
                 }
-              }}
-              onAskCopilot={(m) => {
+              })}
+              onAskCopilot={guardWrite((m) => {
                 openCopilotPinned();
                 handleCopilotSend(`请用工程代码示例帮我讲透错题：${m.mainQuestion}`);
-              }}
+              })}
             />
           ) : null}
         </main>
@@ -1888,7 +3039,7 @@ export function App() {
         {/* 右侧镜像半圆 AI 助手能量舱（与左侧简历半圆对称，不挤压主画布宽度） */}
         <div
           className={`copilot-pod-dock ${copilotOpen ? 'is-open' : ''} ${
-            isStrictSessionActive ? 'is-strict-locked' : ''
+            isStrictSessionActive ? 'is-strict-locked' : isCopilotRunning ? 'is-running' : ''
           }`}
           onMouseEnter={handleCopilotDockEnter}
           onMouseLeave={handleCopilotDockLeave}
@@ -1897,15 +3048,46 @@ export function App() {
             type="button"
             className="copilot-arc-trigger"
             aria-label="展开右侧 AI 伴学助手"
+            title={
+              isStrictSessionActive
+                ? '面试助手（实战考场已锁定答疑）'
+                : isCopilotRunning
+                  ? '面试助手（思考与执行中…）'
+                  : '面试助手'
+            }
             aria-expanded={copilotOpen}
             onClick={() => (copilotOpen ? closeCopilotPod() : openCopilotPinned())}
           >
             {isStrictSessionActive ? (
-              <Lock size={13} className="copilot-lock-icon" aria-hidden="true" />
+              <Lock size={16} className="copilot-lock-icon" aria-hidden="true" />
             ) : (
-              <span className="copilot-star-core" aria-hidden="true" />
+              <svg
+                className="copilot-agent-icon"
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+              >
+                {/* 智能体头部外框与天线 */}
+                <path
+                  d="M12 3v3M8 6h8a4 4 0 0 1 4 4v5a4 4 0 0 1-4 4h-2.5L10 21.5V19H8a4 4 0 0 1-4-4v-5a4 4 0 0 1 4-4Z"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                {/* 智能体双目 */}
+                <circle cx="9.25" cy="12.25" r="1.25" fill="currentColor" />
+                <circle cx="14.75" cy="12.25" r="1.25" fill="currentColor" />
+                {/* 右上角 AI 四芒星徽标 */}
+                <path
+                  className="copilot-agent-spark"
+                  d="M19.5 1.5l.65 1.85L22 4l-1.85.65L19.5 6.5l-.65-1.85L17 4l1.85-.65L19.5 1.5Z"
+                  fill="currentColor"
+                />
+              </svg>
             )}
-            <span className="copilot-trigger-label">AI</span>
           </button>
 
           <div className="copilot-pod-shell" aria-hidden={!copilotOpen}>
@@ -1913,17 +3095,38 @@ export function App() {
               activeTab={activeTab}
               interviewRunning={isStrictSessionActive}
               interviewMode={interviewMode}
-              contextLabel={contextLabel}
-              messages={copilotMessages}
-              onSendMessage={handleCopilotSend}
+              sessions={copilotSessions}
+              activeSessionId={activeCopilotSession?.id ?? ''}
+              runningSessionIds={runningCopilotSessionIds}
+              onSelectSession={setActiveCopilotSessionId}
+              onNewSession={guardWrite(handleNewCopilotSession)}
+              onDeleteSession={guardWrite(handleDeleteCopilotSession)}
+              messages={activeCopilotSession?.messages ?? []}
+              onSendMessage={guardWrite(handleCopilotSend)}
               draftTargetLabel={draftTarget?.label ?? null}
-              onQuickApplyDraft={(quote) => {
+              onQuickApplyDraft={guardWrite((quote) => {
                 if (!draftTarget) return;
                 setAssistantDraft({ suggestionId: draftTarget.suggestionId, fieldKey: draftTarget.fieldKey, text: quote });
                 setActiveTab('resume');
-              }}
+              })}
+              onAcceptDiffProposal={guardWrite((messageId, proposalId, editedValue) => {
+                if (activeCopilotSession) {
+                  handleAcceptCopilotDiff(activeCopilotSession.id, messageId, proposalId, editedValue);
+                }
+              })}
+              onAcceptAllDiffProposals={guardWrite((messageId) => {
+                if (activeCopilotSession) {
+                  handleAcceptAllCopilotDiffs(activeCopilotSession.id, messageId);
+                }
+              })}
+              onRejectDiffProposal={guardWrite((messageId, proposalId) => {
+                if (activeCopilotSession) {
+                  handleRejectCopilotDiff(activeCopilotSession.id, messageId, proposalId);
+                }
+              })}
               pinned={copilotPinned}
               onTogglePin={() => setCopilotPinned((v) => !v)}
+              readOnly={isDemoReadOnly}
               onComposerFocusChange={setCopilotComposerFocused}
               onClose={closeCopilotPod}
             />
@@ -1936,6 +3139,7 @@ export function App() {
         library={modelLibrary}
         onSave={handleSaveModelLibrary}
         onClearStoredKeys={handleClearStoredKeys}
+        onEmbeddingsSynced={() => void refreshKnowledgeFromBackend()}
         onClose={() => setModelModalOpen(false)}
       />
 
@@ -1949,11 +3153,20 @@ export function App() {
         needsJobRole={importModalState.target !== '个人简历' && importModalState.target !== '新简历'}
         backendLive={backendInfo.live}
         canUseVisionApi={canUseApi('vision_ocr')}
+        canUseExtractApi={canUseApi('resume_analysis')}
         modelConfig={modelConfig}
         onOpenModelConfig={() => setModelModalOpen(true)}
         onConfirm={handleConfirmImport}
         onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
       />
+
+      {/* 数据面切换提示：仅由指纹按钮触发，2.8s 自动收起 */}
+      {modeNotice && (
+        <div className="mode-switch-toast" role="status">
+          <span className={`mode-status-dot ${dataMode === 'usage' ? 'is-usage' : 'is-demo'}`} aria-hidden="true" />
+          {modeNotice}
+        </div>
+      )}
     </div>
   );
 }

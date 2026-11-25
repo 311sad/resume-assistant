@@ -16,6 +16,9 @@ import { OriginalQuestionRef } from './experienceCollection';
 
 export const DEFAULT_FOLLOWUP_LIMIT = 2;
 
+/** 单场主问题数上限，与后端 createInterview 的入参护栏保持一致 */
+export const MAX_MAIN_QUESTIONS = 12;
+
 export interface PlanInput {
   sessionId: string;
   mode: InterviewMode;
@@ -101,7 +104,7 @@ export function planQuestionSlots(input: PlanInput): InterviewQuestionItem[] {
   });
 }
 
-/** 按面经集原题直接组卷练习：保留原题干并自动关联最相关的八股切片用于解析与批改 */
+/** 按单篇面经原题直接组卷练习：保留原题干并自动关联最相关的八股切片用于解析与批改 */
 export function planOriginalQuestionSlots(input: {
   sessionId: string;
   collection: InterviewSkill;
@@ -141,7 +144,7 @@ export function planOriginalQuestionSlots(input: {
       sourceTrace: {
         resumeSection: `面经原题 · ${ref.postTitle}`,
         jdRequirement: input.collection.company || input.collection.jobRole,
-        skillTopic: `${input.collection.name}（原题 #${i + 1}）`,
+        skillTopic: `${ref.postTitle}（原题 #${i + 1}）`,
       },
       boundBaguChunkId: best?.doc.id ?? '',
       followupCount: 0,
@@ -489,6 +492,17 @@ export function evaluateQuestion(
     standardAnswerMd: chunk ? chunk.contentMd : '（未绑定八股切片，判分依据为项目评估维度）',
     baguSourceQuote: chunk ? `${chunk.title}｜出处 ${chunk.sourceDoc}` : '无绑定切片',
     recommendMistake: !answered || score < 6,
+    linkedBaguTopics: chunk
+      ? [
+          {
+            chunkId: chunk.id,
+            title: chunk.title,
+            category: chunk.category,
+            sourceDoc: chunk.sourceDoc,
+            mastered: answered && score >= 6,
+          },
+        ]
+      : [],
   };
 
   return questions.map((q) => (q.id === questionId ? { ...q, evalResult: result } : q));
@@ -504,6 +518,11 @@ export function finalizeSession(
     missingQuestionIds: missing,
     sessionStatus: missing.length ? 'evaluating' : 'evaluated',
   };
+}
+
+/** 真正出过的题位：未 prepare 或没有题干的计划槽位不参与判分与复盘 */
+export function isAskedQuestion(q: InterviewQuestionItem): boolean {
+  return q.prepared && q.mainQuestion.trim().length > 0;
 }
 
 export function currentQuestionIndex(questions: InterviewQuestionItem[]): number {

@@ -12,18 +12,48 @@ import {
   type HybridDoc,
 } from '../../functions/_shared/hybrid_rag.ts';
 import { OpConflictError, STALE_PENDING_MS, runIdempotent, type OpRecord, type OpStore } from '../../functions/_shared/ops.ts';
+import { desensitizeText, renderDesensitizedResumeForLlm } from '../../functions/_shared/pii.ts';
+import { renderResumeReviewSkill } from '../../functions/_shared/resume_review_skill.ts';
+import {
+  INTERVIEW_QUESTION_SKILL,
+  renderInterviewQuestionSkill,
+  resolveInterviewSkillRole,
+} from '../../functions/_shared/interview_question_skill.ts';
 import {
   buildEvaluatorPrompt,
   buildInterviewerQuestionPrompt,
   buildResumeAnalysisPrompt,
   buildSkillDistillPrompt,
+  resolveRoleRubric,
+  resolveStageRubric,
   stripReferenceAnswer,
 } from '../../functions/_shared/prompts.ts';
 import { chunkBaguMarkdown } from '../../functions/_shared/bagu_chunker.ts';
-import { createLlmRouter, createRateLimiter } from '../../functions/_shared/llm_router.ts';
-import { createDispatcher } from '../../functions/index.ts';
+import {
+  LOCAL_SENTENCE_TRANSFORMERS_URL,
+  createLlmRouter,
+  createRateLimiter,
+  isLocalHttpUrl,
+  isLocalModelUrl,
+  isLocalSentenceTransformersUrl,
+  shouldDisableThinking,
+} from '../../functions/_shared/llm_router.ts';
+import { createDispatcher } from '../../functions/dispatch.ts';
 import { createWebHandler } from '../../functions/web_adapter.ts';
-import { normalizeExtractedModules } from '../../functions/handlers/resumes.ts';
+import { syncEmbeddings } from '../../functions/handlers/knowledge.ts';
+import { pickLocalModelFolder } from '../../functions/handlers/models.ts';
+import {
+  analyzeResumeSection,
+  normalizeExtractedModules,
+  splitSectionPatchesToSuggestions,
+} from '../../functions/handlers/resumes.ts';
+import {
+  createInterview,
+  prepareInterviewQuestion,
+  submitInterviewAnswer,
+} from '../../functions/handlers/interviews.ts';
+import { evaluateInterviewQuestion } from '../../functions/handlers/evaluations.ts';
+import { chatCopilot } from '../../functions/handlers/copilot.ts';
 import { parseVisionOcr } from '../../functions/handlers/parse.ts';
 import type { HandlerCtx } from '../../functions/context.ts';
 import type { Services, StoragePort, StoredObject } from '../../functions/services.ts';
@@ -354,6 +384,21 @@ check('重复 item_id 被丢弃并记录 issue', normalized.issues.some((i) => i
 check('无 moduleKey 的模块被忽略并记录', normalized.issues.some((i) => i.path.includes('modules[') && i.message.includes('moduleKey')), normalized.issues.map((i) => i.path));
 check('未知模块 key 按自定义模块提示', normalized.issues.some((i) => i.message.includes('按自定义模块处理')));
 check('core 模块自动补位', normalized.modules.modules.some((m) => m.moduleKey === 'skills' && m.entries.length === 0));
+check(
+  '无内容的补壳模块默认关闭（基础信息除外）',
+  normalized.modules.modules.find((m) => m.moduleKey === 'skills')?.enabled === false &&
+    normalized.modules.modules.find((m) => m.moduleKey === 'education')?.enabled === false &&
+    normalized.modules.modules.find((m) => m.moduleKey === 'extras')?.enabled === false &&
+    normalized.modules.modules.find((m) => m.moduleKey === 'basic_info')?.enabled === true,
+  normalized.modules.modules.map((m) => `${m.moduleKey}:${m.enabled}`),
+);
+check(
+  '有内容的模块保持启用（总结/自定义/扩展池）',
+  ['summary', '竞赛获奖', 'papers', 'project', 'internship'].every(
+    (k) => normalized.modules.modules.find((m) => m.moduleKey === k)?.enabled === true,
+  ),
+  normalized.modules.modules.map((m) => `${m.moduleKey}:${m.enabled}`),
+);
 
 const patched = applyFieldPatches(normalized.modules, [
   { moduleKey: 'project', itemId: 'item:proj:1', fieldKey: 'name', newValue: 'RAG 检索链路优化' },
@@ -372,6 +417,35 @@ check('松散占位统一成规范标记', rendered.includes('[待补充真实�
 check('自我评价排在最后', rendered.indexOf('## 自我评价') > rendered.indexOf('## 项目经历'));
 check('全空模块（专业技能/附加信息）不渲染、不占位置', !rendered.includes('## 专业技能') && !rendered.includes('## 附加信息'), rendered);
 
+const glyphRendered = renderResumeContentMd(
+  normalizeSections({
+    modules: [
+      {
+        moduleKey: 'project',
+        enabled: true,
+        entries: [
+          {
+            id: 'item:glyph:1',
+            fields: {
+              name: '多模态简历解析',
+              highlights: '⚪ 多模态文档解析链路\n● ● 双圆点条目\n- 正常条目',
+            },
+          },
+        ],
+      },
+    ],
+  }).modules,
+);
+check(
+  '视觉 OCR 带入的项目符号被剥离，亮点统一为单层无序列表',
+  glyphRendered.includes('- 多模态文档解析链路') &&
+    glyphRendered.includes('- 双圆点条目') &&
+    glyphRendered.includes('- 正常条目') &&
+    !glyphRendered.includes('⚪') &&
+    !glyphRendered.includes('●'),
+  glyphRendered,
+);
+
 const recalled = exemplarEntries(patched.modules);
 check(
   '仅项目/实习经历参与模范召回（教育/技能/总结/基础信息/扩展池/自定义均不召回）',
@@ -389,6 +463,26 @@ check(
   '空条目与空模块不渲染、不占简历位置且不进模范召回',
   emptyRendered === '' && emptyChunks.length === 0,
   { emptyRendered, emptyChunks },
+);
+
+const gatedExtract = normalizeExtractedModules(
+  JSON.stringify({
+    modules: [
+      { moduleKey: 'basic_info', enabled: true, entries: [] },
+      { moduleKey: 'extras', enabled: true, entries: [] },
+      { moduleKey: 'summary', enabled: true, entries: [{ fields: { content: '' } }] },
+      { moduleKey: 'project', enabled: true, entries: [{ id: 'p1', fields: { name: '检索链路', highlights: 'QPS 提升 3 倍' } }] },
+    ],
+  }),
+  '原始简历内容',
+).modules.modules;
+check(
+  '模型抽取出的空模块自动关闭（基础信息与有内容模块保持启用）',
+  gatedExtract.find((m) => m.moduleKey === 'extras')?.enabled === false &&
+    gatedExtract.find((m) => m.moduleKey === 'summary')?.enabled === false &&
+    gatedExtract.find((m) => m.moduleKey === 'basic_info')?.enabled === true &&
+    gatedExtract.find((m) => m.moduleKey === 'project')?.enabled === true,
+  gatedExtract.map((m) => `${m.moduleKey}:${m.enabled}`),
 );
 
 /* ------------------------------------------- 4. 分块分析 Prompt、抽取兜底与模式路由 */
@@ -447,6 +541,51 @@ check(
   '客户端提供真实配置时即使服务端默认 stub 也识别为 request 凭据',
   resolvedWithClientKey.keySource === 'request' && resolvedWithClientKey.hasKey === true,
   resolvedWithClientKey,
+);
+
+const capturedChatBodies: Array<Record<string, unknown>> = [];
+const originalFetch = globalThis.fetch;
+globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+  capturedChatBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+  return new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }], model: 'qwen3-max' }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}) as typeof fetch;
+const thinkingRouter = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  {
+    default: {
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen3-max',
+      apiKey: 'sk-test-local',
+    },
+  },
+  { chat: new Map(), embed: new Map() },
+);
+try {
+  await thinkingRouter.chat({ stage: 'resume_analysis', messages: [{ role: 'user', content: 'hi' }] });
+  await thinkingRouter.chat({ stage: 'interviewer', messages: [{ role: 'user', content: 'hi' }] });
+} finally {
+  globalThis.fetch = originalFetch;
+}
+check(
+  '所有阶段对 DashScope 通义千问统一关闭思考模式',
+  capturedChatBodies[0]?.enable_thinking === false && capturedChatBodies[1]?.enable_thinking === false,
+  capturedChatBodies,
+);
+check(
+  '思考开关只对 DashScope 通义千问 3 系生效，不误伤其他厂商或非思考模型',
+  shouldDisableThinking('qwen3-max', 'https://dashscope.aliyuncs.com/compatible-mode/v1') === true &&
+    shouldDisableThinking('qwen-plus', 'https://dashscope.aliyuncs.com/compatible-mode/v1') === true &&
+    shouldDisableThinking('qwen3-max', 'https://api.openai.com/v1') === false &&
+    shouldDisableThinking('qwen-vl-max', 'https://dashscope.aliyuncs.com/compatible-mode/v1') === false &&
+    shouldDisableThinking('deepseek-chat', 'https://api.deepseek.com') === false,
+  {
+    dashscopeQwen3: shouldDisableThinking('qwen3-max', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
+    openaiHost: shouldDisableThinking('qwen3-max', 'https://api.openai.com/v1'),
+    qwenVl: shouldDisableThinking('qwen-vl-max', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
+  },
 );
 
 /* ------------------------------------------- 5. 面试官与批改器阶段校准 Prompt */
@@ -703,6 +842,1709 @@ check(
     sseText.includes('[DONE]'),
   sseText.slice(0, 120),
 );
+
+/* ------------------------------------------- 9. 本地向量模型路由与统一批量向量化 */
+
+check(
+  '本地 URL 识别覆盖 local:// 与 127.0.0.1/localhost/局域网，不误伤公网',
+  isLocalSentenceTransformersUrl(LOCAL_SENTENCE_TRANSFORMERS_URL) &&
+    isLocalHttpUrl('http://127.0.0.1:11434/v1') &&
+    isLocalModelUrl('http://localhost:1234/v1') &&
+    !isLocalModelUrl('https://api.openai.com/v1'),
+);
+
+let localEmbedCalls = 0;
+const mockLocalEmbedPort = {
+  async test() {
+    return { dim: 4, device: 'cpu', latencyMs: 12 };
+  },
+  async embed(_model: string, inputs: string[]) {
+    localEmbedCalls += 1;
+    return {
+      vectors: inputs.map((_, i) => [1, i + 1, 0.5, 0.25]),
+      dim: 4,
+      device: 'cpu',
+    };
+  },
+};
+
+const localEmbedRouter = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  {
+    embedding: {
+      enabledOverride: true,
+      baseUrl: LOCAL_SENTENCE_TRANSFORMERS_URL,
+      model: 'D:\\models\\bge-m3',
+      apiKey: '',
+    },
+  },
+  { chat: new Map(), embed: new Map() },
+  { localEmbed: mockLocalEmbedPort },
+);
+check('配置本机向量目录且无 API Key 时 canEmbed() 为 true', localEmbedRouter.canEmbed() === true);
+const localEmbedOut = await localEmbedRouter.embed({ inputs: ['RAG 检索', 'Agent 规划'] });
+check(
+  'local://sentence-transformers 免 Key 走本机引擎返回准确向量与维度',
+  localEmbedOut.engine === 'local_python' &&
+    localEmbedOut.dim === 4 &&
+    localEmbedOut.vectors?.length === 2,
+  localEmbedOut,
+);
+
+// 统一批量向量化：入库纯文本（embeddingReady=false）后，连接本地向量模型一次同步八股与模范切片
+const baguStore = [
+  {
+    id: 'b-1',
+    client_id: 'public',
+    job_role: 'AI Agent 开发',
+    category: 'RAG',
+    title: '混合检索',
+    content_md: 'BM25 与向量 RRF 融合',
+    source_doc: 'seed.md#q1',
+    storage_key: null,
+    embedding_json: null as number[] | null,
+    embedding_dim: null as number | null,
+  },
+  {
+    id: 'b-2',
+    client_id: 'cid-sync',
+    job_role: 'AI Agent 开发',
+    category: 'RAG',
+    title: '已向量化切片',
+    content_md: '已有向量不应重复计算',
+    source_doc: 'u.md#q1',
+    storage_key: null,
+    embedding_json: [0.1, 0.2, 0.3, 0.4] as number[] | null,
+    embedding_dim: 4 as number | null,
+  },
+];
+const exStore = [
+  {
+    id: 'ex-1',
+    client_id: 'cid-sync',
+    doc_title: '示范简历',
+    job_role: 'AI Agent 开发',
+    section_type: 'project',
+    content_md: '搭建 Hybrid RAG 平台',
+    tags_json: [],
+    storage_key: null,
+    embedding_json: null as number[] | null,
+    embedding_dim: null as number | null,
+    is_enabled: true,
+  },
+];
+
+const syncServices = {
+  knowledge: {
+    async listBaguPendingEmbedding(_cid: string, force: boolean) {
+      return baguStore.filter((r) => force || !r.embedding_json);
+    },
+    async listExemplarPendingEmbedding(_cid: string, force: boolean) {
+      return exStore.filter((r) => force || !r.embedding_json);
+    },
+    async setBaguEmbedding(_cid: string, id: string, vec: number[], dim: number) {
+      const hit = baguStore.find((r) => r.id === id);
+      if (hit) {
+        hit.embedding_json = vec;
+        hit.embedding_dim = dim;
+      }
+    },
+    async setExemplarEmbedding(_cid: string, id: string, vec: number[], dim: number) {
+      const hit = exStore.find((r) => r.id === id);
+      if (hit) {
+        hit.embedding_json = vec;
+        hit.embedding_dim = dim;
+      }
+    },
+    async embeddingStats() {
+      const bReady = baguStore.filter((r) => Boolean(r.embedding_json)).length;
+      const eReady = exStore.filter((r) => Boolean(r.embedding_json)).length;
+      return {
+        bagu: { total: baguStore.length, ready: bReady, pending: baguStore.length - bReady },
+        exemplars: { total: exStore.length, ready: eReady, pending: exStore.length - eReady },
+        total: baguStore.length + exStore.length,
+        ready: bReady + eReady,
+        pending: baguStore.length - bReady + (exStore.length - eReady),
+        dims: [4],
+      };
+    },
+  },
+} as unknown as Services;
+
+const syncRes = (await syncEmbeddings({
+  req: { method: 'POST', path: '/knowledge/embeddings/sync', query: {}, headers: {}, body: { scope: 'all', force: false }, params: {} },
+  clientId: 'cid-sync',
+  services: syncServices,
+  llm: localEmbedRouter,
+  interviewMode: 'practice',
+})) as { processedBagu: number; processedExemplars: number; dim: number; stats: { pending: number; ready: number } };
+
+check(
+  '统一向量化仅处理未向量化纯文本切片（八股 1 条 + 模范 1 条），跳过已向量化条目并清零 pending',
+  syncRes.processedBagu === 1 &&
+    syncRes.processedExemplars === 1 &&
+    syncRes.dim === 4 &&
+    syncRes.stats.pending === 0 &&
+    syncRes.stats.ready === 3 &&
+    localEmbedCalls === 3,
+  { syncRes, localEmbedCalls },
+);
+
+/* ------------------------------------------- 10. 隐私脱敏与外部 LLM 发送边界 */
+
+const rawExemplarMd = [
+  '# 张三',
+  '姓名：张三 | 手机：13812345678 | 邮箱：zhangsan@example.com | 微信：zs_dev99',
+  '身份证：11010119990101123X',
+  '',
+  '## 项目经历',
+  '- 2026 年搭建 Hybrid RAG 检索引擎，Recall@5 达 92%，P95 延迟 120ms，代码仓库 https://github.com/org/repo',
+].join('\n');
+
+const maskedExemplar = desensitizeText(rawExemplarMd, { maskHeadingName: true });
+check(
+  '模范简历脱敏准确遮罩首行姓名、手机号、邮箱、微信与身份证号，且不误伤指标/年份/GitHub URL',
+  maskedExemplar.text.startsWith('# [已脱敏姓名]') &&
+    !maskedExemplar.text.includes('13812345678') &&
+    !maskedExemplar.text.includes('zhangsan@example.com') &&
+    !maskedExemplar.text.includes('zs_dev99') &&
+    !maskedExemplar.text.includes('11010119990101123X') &&
+    maskedExemplar.text.includes('Recall@5 达 92%') &&
+    maskedExemplar.text.includes('P95 延迟 120ms') &&
+    maskedExemplar.text.includes('2026') &&
+    maskedExemplar.text.includes('https://github.com/org/repo') &&
+    maskedExemplar.count >= 5,
+  maskedExemplar,
+);
+
+const genericHeadingRes = desensitizeText('# 个人简历\n\n## 项目经历\n- 优化向量检索', { maskHeadingName: true });
+const secondPassRes = desensitizeText(maskedExemplar.text, { maskHeadingName: true });
+check(
+  '通用文档标题「# 个人简历」不误伤，且重复脱敏具备幂等性（不再重复计数）',
+  genericHeadingRes.text.startsWith('# 个人简历') && genericHeadingRes.count === 0 && secondPassRes.count === 0,
+  { genericHeadingRes, secondPassRes },
+);
+
+const personalResumeForLlm: ResumeModules = {
+  schemaVersion: 2,
+  modules: [
+    {
+      moduleKey: 'basic_info',
+      enabled: true,
+      entries: [
+        {
+          id: 'b-1',
+          moduleKey: 'basic_info',
+          title: '李四',
+          fields: {
+            name: '李四',
+            phone: '13987654321',
+            email: 'lisi@campus.edu.cn',
+          },
+        },
+      ],
+    },
+    {
+      moduleKey: 'project',
+      enabled: true,
+      entries: [
+        {
+          id: 'p-1',
+          moduleKey: 'project',
+          title: 'OfferSpec',
+          fields: {
+            name: 'OfferSpec',
+            period: '2026.01 - 2026.05',
+            stack: 'TypeScript / PostgreSQL',
+            role: '核心开发',
+            description: '联系我 13987654321 或 lisi@campus.edu.cn 查看 Demo',
+            highlights: '实现 RRF 混合检索与断点恢复状态机',
+          },
+        },
+      ],
+    },
+  ],
+};
+
+const llmSafeResume = renderDesensitizedResumeForLlm(personalResumeForLlm);
+check(
+  '外部 LLM 简历摘要完全剥离 basic_info 并遮罩项目内夹带的联系方式，同时保留工程要点',
+  !llmSafeResume.includes('李四') &&
+    !llmSafeResume.includes('13987654321') &&
+    !llmSafeResume.includes('lisi@campus.edu.cn') &&
+    llmSafeResume.includes('[已脱敏手机]') &&
+    llmSafeResume.includes('[已脱敏邮箱]') &&
+    llmSafeResume.includes('实现 RRF 混合检索与断点恢复状态机'),
+  llmSafeResume,
+);
+
+/* ------------------------------------------- 11. 本机模型文件夹选择端点 */
+
+const pickedFolderRes = (await pickLocalModelFolder({
+  req: { method: 'POST', path: '/models/pick-folder', query: {}, headers: {}, body: {}, params: {} },
+  clientId: 'cid-pick',
+  services: {
+    pickLocalFolder: async () => ({
+      cancelled: false,
+      path: 'D:\\models\\bge-small-zh-v1.5',
+      name: 'bge-small-zh-v1.5',
+      hasModelFiles: true,
+      detectedFiles: ['config.json', 'model.safetensors'],
+    }),
+  } as unknown as Services,
+  llm: localEmbedRouter,
+  interviewMode: 'practice',
+})) as { cancelled: boolean; path: string; name: string; hasModelFiles: boolean };
+
+check(
+  'POST /models/pick-folder 正确透传本机系统文件夹选择结果与模型文件探测状态',
+  pickedFolderRes.cancelled === false &&
+    pickedFolderRes.path === 'D:\\models\\bge-small-zh-v1.5' &&
+    pickedFolderRes.name === 'bge-small-zh-v1.5' &&
+    pickedFolderRes.hasModelFiles === true,
+  pickedFolderRes,
+);
+
+let pickUnsupportedCode = '';
+try {
+  await pickLocalModelFolder({
+    req: { method: 'POST', path: '/models/pick-folder', query: {}, headers: {}, body: {}, params: {} },
+    clientId: 'cid-pick',
+    services: {} as unknown as Services,
+    llm: localEmbedRouter,
+    interviewMode: 'practice',
+  });
+} catch (err) {
+  pickUnsupportedCode = (err as { code?: string }).code ?? '';
+}
+check('无本机目录选择端口（远端/无头环境）时返回 LLM_CONFIG_INVALID', pickUnsupportedCode === 'LLM_CONFIG_INVALID', pickUnsupportedCode);
+
+/* ------------------------------------------- 12. 简历模范召回与面试出题双路向量检索 */
+
+const ragEmbedRouter = createLlmRouter(
+  { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+  {
+    embedding: {
+      enabledOverride: true,
+      baseUrl: LOCAL_SENTENCE_TRANSFORMERS_URL,
+      apiKey: '',
+      model: 'D:\\models\\bge-small-zh-v1.5',
+    },
+  },
+  {
+    chat: new Map([
+      ['resume_analysis', () => JSON.stringify({ fieldPatches: [], reasons: ['ok'] })],
+      ['interviewer', () => JSON.stringify({ stem: '请结合你的项目讲讲检索引擎的召回优化' })],
+    ]),
+    embed: new Map(),
+  },
+  {
+    localEmbed: {
+      async test() {
+        return { dim: 3, device: 'cpu', latencyMs: 1 };
+      },
+      async embed(_model, inputs) {
+        // 查询向量指向第 3 维 [0, 0, 1]
+        return { vectors: inputs.map(() => [0, 0, 1]), dim: 3, device: 'cpu' };
+      },
+    },
+  },
+);
+
+const exVecServices = {
+  resumes: {
+    async get() {
+      return {
+        resume: { id: 'r-vec', current_version_id: 'v-vec' },
+        versions: [
+          {
+            id: 'v-vec',
+            resume_id: 'r-vec',
+            version_no: 1,
+            parent_version_id: null,
+            content_md: '## 项目经历\n- 语义向量平台',
+            sections_json: personalResumeForLlm,
+            analysis_mode: 'general',
+            target_jd_text: '',
+            used_exemplar_rag: true,
+            last_analysis_report_json: null,
+            change_summary: '',
+            created_at: '2026-11-22T00:00:00Z',
+          },
+        ],
+      };
+    },
+  },
+  targetJds: { async get() { return null; } },
+  personas: { async get() { return { target_role: 'AI Agent 开发', stage: '秋招' }; } },
+  knowledge: {
+    async listExemplar() {
+      return [
+        {
+          id: 'ex-unrelated-1',
+          client_id: 'cid-rag',
+          doc_title: '无关模范 A',
+          job_role: 'AI Agent 开发',
+          section_type: 'project',
+          content_md: '做了一个前端组件库与 CSS 主题系统',
+          tags_json: [],
+          storage_key: null,
+          embedding_json: [1, 0, 0],
+          embedding_dim: 3,
+          is_enabled: true,
+        },
+        {
+          id: 'ex-unrelated-2',
+          client_id: 'cid-rag',
+          doc_title: '无关模范 B',
+          job_role: 'AI Agent 开发',
+          section_type: 'project',
+          content_md: '负责安卓音视频编解码与推流优化',
+          tags_json: [],
+          storage_key: null,
+          embedding_json: [0, 1, 0],
+          embedding_dim: 3,
+          is_enabled: true,
+        },
+        {
+          id: 'ex-semantic-hit',
+          client_id: 'cid-rag',
+          doc_title: '语义最匹配模范 C',
+          job_role: 'AI Agent 开发',
+          section_type: 'project',
+          content_md: '构建知识检索与状态恢复架构，端到端提速 40%',
+          tags_json: [],
+          storage_key: null,
+          embedding_json: [0, 0, 1],
+          embedding_dim: 3,
+          is_enabled: true,
+        },
+      ];
+    },
+  },
+} as unknown as Services;
+
+const secVecRes = (await analyzeResumeSection({
+  req: {
+    method: 'POST',
+    path: '/resumes/r-vec/analyze/section',
+    query: {},
+    headers: {},
+    body: { moduleKey: 'project', itemId: 'p-1', useExemplarRag: true },
+    params: { id: 'r-vec' },
+  },
+  clientId: 'cid-rag',
+  services: exVecServices,
+  llm: ragEmbedRouter,
+  interviewMode: 'practice',
+})) as { exemplarRefs: Array<{ id: string }>; exemplarSearchEngine: string };
+
+check(
+  '简历分块诊断启用双路向量召回，优先命中排在第 3 位的语义匹配模范切片（不再盲目取前 2 条）',
+  secVecRes.exemplarSearchEngine === 'bm25+vector' && secVecRes.exemplarRefs[0]?.id === 'ex-semantic-hit',
+  secVecRes,
+);
+
+const prepProbe = { askedWithEmbeddings: false, boundChunkId: null as string | null };
+const prepVecServices = {
+  ops: new MemoryOpStore(),
+  personas: { async get() { return { target_role: 'AI Agent 开发', stage: '秋招' }; } },
+  resumes: {
+    async getVersion() {
+      return {
+        id: 'v-vec',
+        content_md: '',
+        sections_json: personalResumeForLlm,
+      };
+    },
+  },
+  knowledge: {
+    async listBaguForSearch(args: { withEmbeddings: boolean }) {
+      prepProbe.askedWithEmbeddings = args.withEmbeddings;
+      return [
+        {
+          id: 'bagu-miss',
+          client_id: 'cid-rag',
+          job_role: 'AI Agent 开发',
+          category: '前端',
+          title: 'CSS 盒模型',
+          content_md: 'content-box 与 border-box 区别',
+          source_doc: 'fe.md',
+          storage_key: null,
+          embedding_json: [1, 0, 0],
+          embedding_dim: 3,
+        },
+        {
+          id: 'bagu-vec-hit',
+          client_id: 'cid-rag',
+          job_role: 'AI Agent 开发',
+          category: 'RAG',
+          title: '向量召回与重排机制',
+          content_md: '余弦相似度检索与倒数秩融合原理',
+          source_doc: 'rag.md',
+          storage_key: null,
+          embedding_json: [0, 0, 1],
+          embedding_dim: 3,
+        },
+      ];
+    },
+  },
+  interviews: {
+    async getSession() {
+      return {
+        session: {
+          id: 's-vec',
+          resume_version_id: 'v-vec',
+          jd_id: null,
+          target_jd_text: '负责智能检索系统建设',
+          skill_ids_json: [],
+          mode: 'practice',
+          analysis_mode: 'general',
+          job_role: 'AI Agent 开发',
+          total_questions: 1,
+          max_followups: 2,
+          status: 'in_progress',
+          created_at: '2026-11-22T00:00:00Z',
+        },
+        questions: [
+          {
+            id: 'q-vec-1',
+            session_id: 's-vec',
+            seq_index: 1,
+            question_type: 'bagu',
+            prepared: false,
+            main_question_text: null,
+            bound_bagu_chunk_id: null,
+            source_trace_json: { skillTopic: '语义匹配' },
+            qa_thread_json: [],
+            followup_count: 0,
+            is_skipped: false,
+            practice_flags_json: {},
+            eval_result_json: null,
+            pending_action: null,
+            last_op_id: null,
+          },
+        ],
+      };
+    },
+    async updateQuestion(_cid: string, _sid: string, _qid: string, patch: { bound_bagu_chunk_id?: string | null }) {
+      prepProbe.boundChunkId = patch.bound_bagu_chunk_id ?? null;
+      return {
+        id: 'q-vec-1',
+        session_id: 's-vec',
+        seq_index: 1,
+        question_type: 'bagu',
+        prepared: true,
+        main_question_text: '请结合你的项目讲讲检索引擎的召回优化',
+        bound_bagu_chunk_id: prepProbe.boundChunkId,
+        source_trace_json: { skillTopic: '语义匹配' },
+        qa_thread_json: [{ id: 'q-vec-1:t0', role: 'interviewer', content: '请结合你的项目讲讲检索引擎的召回优化' }],
+        followup_count: 0,
+        is_skipped: false,
+        practice_flags_json: {},
+        eval_result_json: null,
+        pending_action: null,
+        last_op_id: 'prep-op-1',
+      };
+    },
+  },
+} as unknown as Services;
+
+const prepVecRes = (await prepareInterviewQuestion({
+  req: {
+    method: 'POST',
+    path: '/interviews/s-vec/questions/q-vec-1/prepare',
+    query: {},
+    headers: {},
+    body: { op_id: 'prep-op-1' },
+    params: { sid: 's-vec', qid: 'q-vec-1' },
+  },
+  clientId: 'cid-rag',
+  services: prepVecServices,
+  llm: ragEmbedRouter,
+  interviewMode: 'practice',
+})) as { baguSearchEngine: string };
+
+check(
+  '面试出题在已配向量模型时开启 withEmbeddings=true 并以 bm25+vector 命中语义匹配八股',
+  prepProbe.askedWithEmbeddings === true &&
+    prepVecRes.baguSearchEngine === 'bm25+vector' &&
+    prepProbe.boundChunkId === 'bagu-vec-hit',
+  { prepProbe, prepVecRes },
+);
+
+/* ------------------------------------------- 13. 动态岗位 × 阶段 Rubric 与多行亮点外科手术式改写约束 */
+
+const stageDaily = resolveStageRubric('日常实习');
+const stageSummer = resolveStageRubric('暑期实习');
+const stageFull = resolveStageRubric('校招正式批');
+check(
+  '求职阶段标尺按 日常实习 / 暑期实习 / 校招正式批 清晰拉开 3 档难度与侧重点',
+  stageDaily.difficulty === '基础落地' &&
+    stageSummer.difficulty === '中等偏严' &&
+    stageFull.difficulty === '高严苛度' &&
+    stageDaily.resumeSectionFocus !== stageSummer.resumeSectionFocus &&
+    stageSummer.resumeSectionFocus !== stageFull.resumeSectionFocus,
+  { stageDaily, stageSummer, stageFull },
+);
+
+const roleAgent = resolveRoleRubric('AI Agent 开发');
+const roleBackend = resolveRoleRubric('Java 后端开发');
+const roleFrontend = resolveRoleRubric('前端开发');
+const roleUnknown = resolveRoleRubric('嵌入式驱动开发');
+check(
+  '岗位族路由准确区分 AI Agent / 后端 / 前端 并对未预置岗位回落通用工程 Rubric',
+  roleAgent.family === 'ai_agent' &&
+    roleBackend.family === 'backend' &&
+    roleFrontend.family === 'frontend' &&
+    roleUnknown.family === 'general',
+  { roleAgent, roleBackend, roleFrontend, roleUnknown },
+);
+
+const agentProjPrompt = buildResumeAnalysisPrompt({
+  scope: 'section',
+  contentMd: '负责智能体编排',
+  targetRole: 'AI Agent 开发',
+  stage: '暑期实习',
+  mode: 'general',
+  moduleKey: 'project',
+  moduleLabel: '项目经历',
+});
+const backendGlobalPrompt = buildResumeAnalysisPrompt({
+  scope: 'global',
+  contentMd: '参与高并发订单系统开发',
+  targetRole: 'Java 后端开发',
+  stage: '校招正式批',
+  mode: 'general',
+});
+const agentSys = String(agentProjPrompt[0]?.content ?? '');
+const backendSys = String(backendGlobalPrompt[0]?.content ?? '');
+check(
+  '诊断 System Prompt 按岗位与阶段动态注入专属审查视角、难度档位与多行亮点局部改写规则',
+  agentSys.includes('AI Agent / 大模型应用') &&
+    agentSys.includes('暑期实习') &&
+    agentSys.includes('中等偏严') &&
+    agentSys.includes('必须原字保留') &&
+    agentSys.includes('"fieldPatches":[]') &&
+    backendSys.includes('后端开发') &&
+    backendSys.includes('高严苛度') &&
+    backendSys.includes('Redis 缓存一致性'),
+  { agentSys: agentSys.slice(0, 260), backendSys: backendSys.slice(0, 260) },
+);
+
+const skillsSkillText = renderResumeReviewSkill('section', 'skills');
+const projectSkillText = renderResumeReviewSkill('section', 'project');
+const internSkillText = renderResumeReviewSkill('section', 'internship');
+const globalSkillText = renderResumeReviewSkill('global');
+const skillsPromptSys = String(
+  buildResumeAnalysisPrompt({
+    scope: 'section',
+    contentMd: '熟悉 Python、LangGraph',
+    targetRole: 'AI Agent 开发',
+    stage: '日常实习',
+    mode: 'general',
+    moduleKey: 'skills',
+    moduleLabel: '专业技能',
+  })[0]?.content ?? '',
+);
+check(
+  '提炼的简历审查 Skill 按模块精准切片注入（技能/项目/实习/宏观各自包含正反例红线且不互相污染）',
+  skillsSkillText.includes('专业技能审查 Skill') &&
+    skillsSkillText.includes('确保内容精确、语义不丢失') &&
+    projectSkillText.includes('功能说明书') &&
+    projectSkillText.includes('QLoRA') &&
+    projectSkillText.includes('模板味') &&
+    internSkillText.includes('产品宣传册') &&
+    globalSkillText.includes('宏观简历审查 Skill') &&
+    skillsPromptSys.includes('专业技能审查 Skill') &&
+    !skillsPromptSys.includes('【项目经历审查 Skill】') &&
+    agentSys.includes('【项目经历审查 Skill】') &&
+    backendSys.includes('【宏观简历审查 Skill】'),
+  {
+    skillsLen: skillsSkillText.length,
+    projectLen: projectSkillText.length,
+    internLen: internSkillText.length,
+  },
+);
+
+const agentMainSkill = renderInterviewQuestionSkill({
+  jobRole: 'AI Agent 开发',
+  round: 0,
+  questionType: 'project',
+});
+const backendFollowupSkill = renderInterviewQuestionSkill({
+  jobRole: 'Java 后端开发',
+  round: 1,
+  questionType: 'bagu',
+});
+const fullstackMainSkill = renderInterviewQuestionSkill({
+  jobRole: 'AI 全栈开发',
+  round: 0,
+  questionType: 'project',
+});
+const backendMainPromptSys = String(
+  buildInterviewerQuestionPrompt({
+    jobRole: 'Java 后端开发',
+    stage: '校招正式批',
+    mode: 'strict',
+    questionType: 'bagu',
+    skillLabels: ['Redis 与 MQ'],
+    referenceChunk: {
+      title: '缓存一致性',
+      category: 'Redis',
+      contentMd: '先写数据库再删缓存',
+    },
+    resumeDigest: '订单与库存扣减系统',
+    round: 0,
+  })[0]?.content ?? '',
+);
+const customOverriddenSkill = renderInterviewQuestionSkill({
+  jobRole: 'Java 后端开发',
+  round: 0,
+  questionType: 'project',
+  customSkills: [
+    {
+      name: '拼多多提前批面经',
+      company: '拼多多',
+      styleTone: '紧盯超时副作用与崩溃中间态',
+      followupRules: ['超时重试必问操作标识幂等反查'],
+      hotTopics: ['MQ重复消费', '缓存一致性'],
+      questionExamples: ['业务已经写进数据库，还没 ACK 就崩了，消息重投怎么防重？'],
+    },
+  ],
+});
+check(
+  '模拟面试出题 Skill 支持「深水探针」默认基座 + 岗位专属叠加 + Few-Shot 实例，且勾选面经 Skill 时动态替换通用基座并保留岗位 Skill',
+  resolveInterviewSkillRole('AI Agent 开发') === 'ai_agent' &&
+    resolveInterviewSkillRole('Java 后端开发') === 'backend' &&
+    resolveInterviewSkillRole('AI 全栈工程师') === 'ai_fullstack' &&
+    INTERVIEW_QUESTION_SKILL.common.examples.length >= 3 &&
+    INTERVIEW_QUESTION_SKILL.roles.ai_agent.examples.length >= 3 &&
+    INTERVIEW_QUESTION_SKILL.roles.backend.examples.length >= 3 &&
+    INTERVIEW_QUESTION_SKILL.roles.ai_fullstack.examples.length >= 2 &&
+    agentMainSkill.includes('深水探针 · 通用深挖基座') &&
+    agentMainSkill.includes('通用出题示范') &&
+    agentMainSkill.includes('岗位出题示范') &&
+    agentMainSkill.includes('AI Agent 与大模型应用开发出题 Skill') &&
+    !agentMainSkill.includes('二阶追问击穿点') &&
+    backendFollowupSkill.includes('第 1 轮追问压迫规范') &&
+    backendFollowupSkill.includes('Java 与通用后端开发出题 Skill（二阶追问击穿点）') &&
+    backendFollowupSkill.includes('岗位追问示范') &&
+    fullstackMainSkill.includes('AI 全栈与 AI 原生工程效能出题 Skill') &&
+    fullstackMainSkill.includes('2~3 轮') &&
+    backendMainPromptSys.includes('Java 与通用后端开发出题 Skill') &&
+    String(followupPrompt[0]?.content ?? '').includes('AI Agent 与大模型应用开发出题 Skill（二阶追问击穿点）') &&
+    customOverriddenSkill.includes('动态面经策略基座：拼多多·拼多多提前批面经') &&
+    customOverriddenSkill.includes('业务已经写进数据库，还没 ACK 就崩了') &&
+    customOverriddenSkill.includes('Java 与通用后端开发出题 Skill') &&
+    !customOverriddenSkill.includes('默认通用基座'),
+  {
+    agentMainLen: agentMainSkill.length,
+    backendFollowupLen: backendFollowupSkill.length,
+    customOverriddenLen: customOverriddenSkill.length,
+  },
+);
+
+const crossRolePrompt = buildResumeAnalysisPrompt({
+  scope: 'section',
+  contentMd: '搭建检索问答系统',
+  targetRole: 'AI Agent 开发',
+  stage: '暑期实习',
+  mode: 'general',
+  moduleKey: 'project',
+  moduleLabel: '项目经历',
+  exemplars: [
+    {
+      id: 'ex-java-1',
+      title: '模范简历 2 · 项目经历',
+      jobRole: 'Java 后端',
+      tags: ['MCP', 'Plan-Execute-Replan'],
+      contentMd: '基于 Plan-Execute-Replan 组织告警分析',
+    },
+  ],
+});
+const crossRoleUserText = String(crossRolePrompt[1]?.content ?? '');
+const crossRoleProbe = { receivedJobRole: 'SENTINEL' as string | undefined };
+await analyzeResumeSection({
+  req: {
+    method: 'POST',
+    path: '/resumes/r-vec/analyze/section',
+    query: {},
+    headers: {},
+    body: { moduleKey: 'project', itemId: 'p-1', useExemplarRag: true },
+    params: { id: 'r-vec' },
+  },
+  clientId: 'cid-cross',
+  services: {
+    ...exVecServices,
+    knowledge: {
+      async listExemplar(filter: { jobRole?: string }) {
+        crossRoleProbe.receivedJobRole = filter.jobRole;
+        return [];
+      },
+    },
+  } as unknown as Services,
+  llm: ragEmbedRouter,
+  interviewMode: 'practice',
+});
+
+check(
+  '模范简历召回不按岗位硬过滤，且范本块向 AI 透传原简历岗位与标签元信息',
+  crossRoleProbe.receivedJobRole === undefined &&
+    crossRoleUserText.includes('原简历岗位：Java 后端') &&
+    crossRoleUserText.includes('标签：MCP、Plan-Execute-Replan'),
+  { crossRoleProbe, excerpt: crossRoleUserText.slice(-260) },
+);
+
+/* ------------------------------------------- 14. 常驻 AI 助手 Tool-Use Agent + 受控写操作 + 实战防作弊 */
+
+const copilotMistakeStore = [
+  {
+    id: 'mk-1',
+    client_id: 'cid-cop',
+    job_role: 'AI Agent 开发',
+    skill_name: 'RAG',
+    main_question_text: 'RRF 融合公式里的常数 k 有什么作用？',
+    score: 5,
+    mastery_status: 'unmastered' as 'unmastered' | 'mastered',
+    bagu_source_quote: 'k=60 用于压平头部名次分差',
+  },
+];
+const copilotProbe = { step: 0, updatedId: '', updatedStatus: '' };
+const copilotMockLlm = {
+  mode: 'real' as const,
+  resolve: () => ({
+    stage: 'copilot' as const,
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'mock-tool-model',
+    temperature: 0.3,
+    keySource: 'request' as const,
+    hasKey: true,
+    overridden: true,
+  }),
+  canEmbed: () => false,
+  status: () => [],
+  async chat() {
+    copilotProbe.step += 1;
+    if (copilotProbe.step === 1) {
+      return {
+        text: '',
+        toolCalls: [{ id: 'tc-1', type: 'function' as const, function: { name: 'list_mistakes', arguments: '{"status":"unmastered"}' } }],
+        stage: 'copilot' as const,
+        model: 'mock-tool-model',
+        engine: 'openai_compatible' as const,
+        usage: { promptTokens: 10, completionTokens: 10 },
+      };
+    }
+    if (copilotProbe.step === 2) {
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'tc-2',
+            type: 'function' as const,
+            function: { name: 'update_mistake_mastery', arguments: '{"mistakeId":"mk-1","masteryStatus":"mastered"}' },
+          },
+        ],
+        stage: 'copilot' as const,
+        model: 'mock-tool-model',
+        engine: 'openai_compatible' as const,
+        usage: { promptTokens: 10, completionTokens: 10 },
+      };
+    }
+    return {
+      text: '已将错题「RRF 融合公式里的常数 k 有什么作用？」标注为已掌握。',
+      stage: 'copilot' as const,
+      model: 'mock-tool-model',
+      engine: 'openai_compatible' as const,
+      usage: { promptTokens: 10, completionTokens: 10 },
+    };
+  },
+  async *chatStream() {
+    yield '已将错题标注为已掌握。';
+  },
+  async embed() {
+    return { vectors: [], dim: 0, stage: 'embedding' as const, model: 'none', engine: 'stub' as const };
+  },
+};
+
+const copilotServices = {
+  interviews: { async hasActiveStrictSession() { return false; } },
+  personas: { async get() { return { target_role: 'AI Agent 开发', stage: '暑期实习' }; } },
+  mistakes: {
+    async list() { return copilotMistakeStore; },
+    async updateMastery(_cid: string, id: string, status: 'mastered' | 'unmastered') {
+      const hit = copilotMistakeStore.find((m) => m.id === id);
+      if (!hit) return null;
+      hit.mastery_status = status;
+      copilotProbe.updatedId = id;
+      copilotProbe.updatedStatus = status;
+      return hit;
+    },
+  },
+} as unknown as Services;
+
+const copRes = await chatCopilot({
+  req: {
+    method: 'POST',
+    path: '/copilot/chat',
+    query: {},
+    headers: {},
+    body: { message: '帮我操作把第1道待攻克错题标为已掌握', context: { tab: 'review' } },
+    params: {},
+  },
+  clientId: 'cid-cop',
+  services: copilotServices,
+  llm: copilotMockLlm,
+  interviewMode: 'practice',
+});
+let copSseText = '';
+if (copRes.stream) {
+  for await (const chunk of copRes.stream) copSseText += chunk;
+}
+check(
+  '常驻助手不被「操作」关键词误拦截，完整走通 list_mistakes -> update_mistake_mastery 并回推前端刷新事件',
+  copilotProbe.updatedId === 'mk-1' &&
+    copilotProbe.updatedStatus === 'mastered' &&
+    copSseText.includes('"tool":{"name":"list_mistakes"') &&
+    copSseText.includes('"action":{"type":"refresh_mistakes"') &&
+    copSseText.includes('已掌握') &&
+    copSseText.includes('data: [DONE]'),
+  { copilotProbe, copSseText: copSseText.slice(0, 320) },
+);
+
+let copStrictCode = '';
+try {
+  await chatCopilot({
+    req: {
+      method: 'POST',
+      path: '/copilot/chat',
+      query: {},
+      headers: {},
+      body: { message: '帮我查一下八股里 RRF 的原理' },
+      params: {},
+    },
+    clientId: 'cid-cop',
+    services: copilotServices,
+    llm: copilotMockLlm,
+    interviewMode: 'strict',
+  });
+} catch (err) {
+  copStrictCode = (err as { code?: string }).code ?? '';
+}
+check('实战模式下助手工具与 RAG 在服务端硬拦截返回 403 STRICT_MODE_FORBIDDEN', copStrictCode === 'STRICT_MODE_FORBIDDEN', copStrictCode);
+
+const splitDemo = splitSectionPatchesToSuggestions({
+  baseId: 'api:v1:project:p1',
+  moduleKey: 'project',
+  moduleLabel: '项目经历',
+  itemId: 'p1',
+  itemTitle: 'RAG 问答系统',
+  entry: {
+    id: 'p1',
+    moduleKey: 'project',
+    title: 'RAG 问答系统',
+    fields: {
+      name: 'RAG 问答系统',
+      stack: 'FastAPI',
+      highlights: '亮点一原句\n亮点二原句（已合格）\n亮点三原句\n亮点四原句',
+    },
+  },
+  bulletFieldKeys: new Set(['highlights']),
+  fieldPatches: [
+    {
+      fieldKey: 'highlights',
+      fieldLabel: '项目亮点',
+      originalValue: '亮点一原句\n亮点二原句（已合格）\n亮点三原句\n亮点四原句',
+      suggestedValue: '亮点一改写版\n亮点二原句（已合格）\n亮点三改写版\n亮点四改写版',
+      bulletReasons: new Map([
+        [0, '第 1 条补充检索评测口径'],
+        [2, '第 3 条补充超时熔断方案'],
+      ]),
+    },
+  ],
+  reasons: ['第 1 条缺少指标', '第 4 条泛述改为具体架构选型'],
+  riskWarnings: ['面试必问评测集样本规模'],
+  exemplarRefs: [{ id: 'ex-1', title: '范本 A', excerpt: '检索链路...' }],
+});
+check(
+  '单项目多亮点改写自动拆分为独立子建议（跳过未改动的第 2 条，3 条修改各自携带独立 bulletIndex 与修改理由）',
+  splitDemo.length === 3 &&
+    splitDemo[0].id === 'api:v1:project:p1:highlights:b0' &&
+    splitDemo[0].fieldPatches[0].bulletIndex === 0 &&
+    splitDemo[0].reasons[0] === '第 1 条补充检索评测口径' &&
+    splitDemo[1].fieldPatches[0].bulletIndex === 2 &&
+    splitDemo[1].reasons[0] === '第 3 条补充超时熔断方案' &&
+    splitDemo[2].fieldPatches[0].bulletIndex === 3 &&
+    splitDemo[2].reasons[0].includes('第 4 条') &&
+    splitDemo[2].exemplarRefs.length === 1,
+  splitDemo.map((s) => ({ id: s.id, idx: s.fieldPatches[0].bulletIndex, reasons: s.reasons })),
+);
+
+const perChannelDemo = searchHybrid({
+  corpus: [
+    { id: 'c1', jobRole: 'AI Agent 开发', category: 'MQ', title: '消息顺序性', contentMd: 'MQ 顺序消费与分区有序', embedding: [1, 0, 0] },
+    { id: 'c2', jobRole: 'AI Agent 开发', category: 'MQ', title: '消息重复消费幂等', contentMd: '写库未 ACK 崩溃重投防重', embedding: [0.95, 0.05, 0] },
+    { id: 'c3', jobRole: 'AI Agent 开发', category: 'MQ', title: '消息丢失确认', contentMd: '生产端 confirm 与消费端 ack', embedding: [0.9, 0.1, 0] },
+    { id: 'c4', jobRole: 'AI Agent 开发', category: '缓存', title: '缓存一致性', contentMd: '先写库再删缓存', embedding: [0.4, 0.6, 0] },
+    { id: 'c5', jobRole: 'AI Agent 开发', category: '锁', title: '分布式锁', contentMd: 'Redisson 看门狗续期', embedding: [0.2, 0.8, 0] },
+    { id: 'c6', jobRole: 'AI Agent 开发', category: '其他', title: '线程池参数', contentMd: 'corePoolSize 队列', embedding: [0.1, 0.9, 0] },
+  ],
+  corpusKey: 'unit:per-channel-5-rrf-3',
+  query: '消息顺序 重复消费 丢失',
+  queryEmbedding: [1, 0, 0],
+  perChannelTopK: 5,
+  topK: 3,
+});
+const multiChunkEvalPrompt = buildEvaluatorPrompt({
+  stem: '消息顺序、重复消费和丢失怎么处理？',
+  answer: '按订单哈希分区保序，消费端用唯一约束防重',
+  referenceChunk: { title: '消息顺序性', category: 'MQ', contentMd: '分区有序' },
+  extraReferenceChunks: [
+    { title: '消息重复消费幂等', category: 'MQ', contentMd: '唯一约束防重' },
+    { title: '消息丢失确认', category: 'MQ', contentMd: 'confirm + ack' },
+  ],
+  followedRounds: 1,
+  practiceFlags: [],
+  jobRole: 'Java 后端开发',
+  stage: '校招正式批',
+});
+const skillOrigQuotaPrompt = buildInterviewerQuestionPrompt({
+  jobRole: 'AI Agent 开发',
+  stage: '校招正式批',
+  mode: 'strict',
+  questionType: 'project',
+  skillLabels: ['拼多多面经 · 原题改编'],
+  preferredOriginalQuestion: 'Agent 调用外部写工具超时后怎么确认上一次是否执行成功？',
+  referenceChunk: { title: 'Agent 幂等', category: 'Agent', contentMd: '操作标识反查' },
+  resumeDigest: '构建了客服工单 Agent',
+  round: 0,
+});
+check(
+  '混合检索支持每路 Top-5 + RRF 取 Top-3、批改器支持 3 切片联合溯源与兜底评判、主问支持 Skill 原文题配额注入',
+  perChannelDemo.engine === 'bm25+vector' &&
+    perChannelDemo.hits.length === 3 &&
+    perChannelDemo.hits[0].doc.id === 'c1' &&
+    String(multiChunkEvalPrompt[0]?.content ?? '').includes('允许结合公认的软件工程与行业最佳实践补充评判') &&
+    String(multiChunkEvalPrompt[1]?.content ?? '').includes('辅助参考切片 #2【消息重复消费幂等】') &&
+    String(multiChunkEvalPrompt[1]?.content ?? '').includes('辅助参考切片 #3【消息丢失确认】') &&
+    String(skillOrigQuotaPrompt[1]?.content ?? '').includes('【本题命中 Skill 原文题配额】') &&
+    String(skillOrigQuotaPrompt[1]?.content ?? '').includes('Agent 调用外部写工具超时后怎么确认上一次是否执行成功'),
+  {
+    hits: perChannelDemo.hits.map((h) => h.doc.id),
+  },
+);
+
+const deltaPromptMsgs = buildResumeAnalysisPrompt({
+  scope: 'section',
+  moduleKey: 'project',
+  moduleLabel: '项目经历',
+  itemId: 'p-delta',
+  itemTitle: 'Agent 编排平台',
+  contentMd: '',
+  targetRole: 'AI Agent 开发',
+  stage: '暑期实习',
+  jdText: 'A'.repeat(2500),
+  mode: 'jd_targeted',
+  entryFields: [
+    { key: 'name', label: '项目名称', value: 'Agent 编排平台' },
+    { key: 'highlights', label: '核心亮点', value: '原始亮点一\n原始亮点二（已合格）\n原始亮点三' },
+  ],
+  exemplars: [{ id: 'ex-d1', title: '范本', contentMd: 'B'.repeat(1000) }],
+});
+const deltaUserText = String(deltaPromptMsgs[1]?.content ?? '');
+const deltaSectionRes = (await analyzeResumeSection({
+  req: {
+    method: 'POST',
+    path: '/resumes/r-delta/analyze/section',
+    query: {},
+    headers: {},
+    body: { moduleKey: 'project', itemId: 'p-delta', useExemplarRag: false },
+    params: { id: 'r-delta' },
+  },
+  clientId: 'cid-delta',
+  services: {
+    ops: new MemoryOpStore(),
+    targetJds: { async get() { return null; } },
+    personas: { async get() { return { target_role: 'AI Agent 开发', stage: '暑期实习' }; } },
+    resumes: {
+      async get() {
+        return {
+          resume: { id: 'r-delta', job_role: 'AI Agent 开发', current_version_id: 'v-delta' },
+          versions: [
+            {
+              id: 'v-delta',
+              resume_id: 'r-delta',
+              version_no: 1,
+              content_md: '',
+              sections_json: {
+                modules: [
+                  {
+                    moduleKey: 'project',
+                    label: '项目经历',
+                    entries: [
+                      {
+                        id: 'p-delta',
+                        moduleKey: 'project',
+                        title: 'Agent 编排平台',
+                        fields: {
+                          name: 'Agent 编排平台',
+                          highlights: '原始亮点一\n原始亮点二（已合格）\n原始亮点三',
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+    knowledge: { async listExemplar() { return []; } },
+  } as unknown as Services,
+  llm: {
+    canEmbed: () => false,
+    async chat() {
+      return {
+        engine: 'test',
+        model: 'mock',
+        text: JSON.stringify({
+          fieldPatches: [
+            {
+              fieldKey: 'highlights',
+              bulletPatches: [
+                { bulletIndex: 0, suggested: '检索引擎：改造亮点一并补充评测集', reason: '补充评测口径' },
+                { bulletIndex: 2, suggested: '容错治理：改造亮点三并补充重试幂等', reason: '补充线上护栏' },
+              ],
+            },
+          ],
+          riskWarnings: ['面试必问评测集样本数'],
+        }),
+      };
+    },
+  } as unknown as Parameters<typeof analyzeResumeSection>[0]['llm'],
+  interviewMode: 'practice',
+})) as {
+  suggestions: Array<{
+    fieldPatches: Array<{ bulletIndex?: number; originalValue: string; suggestedValue: string }>;
+    reasons: string[];
+  }>;
+};
+check(
+  '分块诊断支持 bulletPatches 差量合并（无需回吐 originalValue/未改行/顶层 reasons）且截断 JD 与范本长度',
+  deltaUserText.includes('[0] 原始亮点一') &&
+    deltaUserText.includes('[1] 原始亮点二（已合格）') &&
+    !deltaUserText.includes('A'.repeat(1600)) &&
+    !deltaUserText.includes('B'.repeat(700)) &&
+    deltaSectionRes.suggestions.length === 2 &&
+    deltaSectionRes.suggestions[0].fieldPatches[0].bulletIndex === 0 &&
+    deltaSectionRes.suggestions[0].fieldPatches[0].originalValue === '原始亮点一' &&
+    deltaSectionRes.suggestions[0].reasons[0] === '补充评测口径' &&
+    deltaSectionRes.suggestions[1].fieldPatches[0].bulletIndex === 2 &&
+    deltaSectionRes.suggestions[1].fieldPatches[0].originalValue === '原始亮点三' &&
+    deltaSectionRes.suggestions[1].reasons[0] === '补充线上护栏',
+  { suggestions: deltaSectionRes.suggestions },
+);
+
+// ── 高级参数透传：Embedding(dimensions+400回退+L2归一化) / Chat(top_p+stream) / Vision(visionDetail) ──
+{
+  // 1. 本机向量引擎透传 embedDim 与 embedNorm
+  let capturedOpts: { dim?: number; normalize?: boolean } | undefined;
+  const localParamRouter = createLlmRouter(
+    { mode: 'stub', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+    {
+      embedding: {
+        enabledOverride: true,
+        baseUrl: LOCAL_SENTENCE_TRANSFORMERS_URL,
+        apiKey: '',
+        model: 'D:\\models\\bge-m3',
+        params: { embedDim: '512', embedNorm: false },
+      },
+      vision_ocr: {
+        enabledOverride: true,
+        baseUrl: 'https://example.invalid/v1',
+        apiKey: 'sk-test',
+        model: 'qwen-vl-max',
+        params: { visionDetail: 'low' },
+      },
+    },
+    { chat: new Map(), embed: new Map() },
+    {
+      localEmbed: {
+        async test(_m, opts) {
+          capturedOpts = opts;
+          return { dim: opts?.dim ?? 1024, device: 'cpu', latencyMs: 1 };
+        },
+        async embed(_m, inputs, opts) {
+          capturedOpts = opts;
+          const d = opts?.dim ?? 1024;
+          return { vectors: inputs.map(() => Array(d).fill(0.1)), dim: d, device: 'cpu' };
+        },
+      },
+    },
+  );
+  const localParamRes = await localParamRouter.embed({ inputs: ['维度透传'] });
+  check(
+    '本机向量引擎透传 embedDim 与 embedNorm',
+    capturedOpts?.dim === 512 && capturedOpts?.normalize === false && localParamRes.dim === 512,
+    { capturedOpts, dim: localParamRes.dim },
+  );
+  check(
+    'vision_ocr 槽位正确解析 visionDetail 高级参数',
+    localParamRouter.resolve('vision_ocr').visionDetail === 'low',
+    localParamRouter.resolve('vision_ocr'),
+  );
+
+  // 2. 云端 /embeddings 透传 dimensions，遇 400 自动去掉 dimensions 重试，且默认做 L2 归一化
+  //    同时验证 chat() 透传 top_p、chatStream() 在 stream=false 时走非流式
+  const originalFetch = globalThis.fetch;
+  const capturedPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    capturedPayloads.push({ url, body });
+
+    if (url.endsWith('/embeddings')) {
+      const inputsArr = Array.isArray(body.input) ? body.input : [];
+      if (inputsArr.length > 10) {
+        return new Response(
+          JSON.stringify({ error: { message: 'batch size is invalid, it should not be larger than 10.' } }),
+          { status: 400 },
+        );
+      }
+      if ('dimensions' in body) {
+        return new Response(JSON.stringify({ error: { message: 'Unknown parameter: dimensions' } }), { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({ data: inputsArr.map(() => ({ embedding: [3, 4] })), model: 'embed-mock' }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith('/chat/completions')) {
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'non-stream-ok' } }], model: 'chat-mock' }),
+        { status: 200 },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const cloudRouter = createLlmRouter(
+      { mode: 'real', baseUrl: '', apiKey: '', models: {}, requestTimeoutMs: 5000 },
+      {
+        default: {
+          enabledOverride: true,
+          baseUrl: 'https://mock.llm.local/v1',
+          apiKey: 'sk-mock',
+          model: 'chat-mock',
+          temperature: 0.5,
+          params: { topP: 0.85, stream: false, maxTokens: '256', tokenParam: 'max_completion_tokens' },
+        },
+        embedding: {
+          enabledOverride: true,
+          baseUrl: 'https://mock.llm.local/v1',
+          apiKey: 'sk-mock',
+          model: 'embed-mock',
+          params: { embedDim: '256', embedNorm: true },
+        },
+      },
+    );
+
+    const embRes = await cloudRouter.embed({ inputs: Array.from({ length: 12 }, (_, idx) => `item-${idx}`) });
+    const embCalls = capturedPayloads.filter((p) => p.url.endsWith('/embeddings'));
+    const vec0 = embRes.vectors?.[0] ?? [];
+    const normOk = vec0.length === 2 && Math.abs(vec0[0] - 0.6) < 1e-5 && Math.abs(vec0[1] - 0.8) < 1e-5;
+    check(
+      '云端 Embedding 自动按每批 ≤10 条分片，透传 dimensions，遇 400 自动去参重试且默认 L2 归一化',
+      embCalls.length === 3 &&
+        (embCalls[0].body.input as string[]).length === 10 &&
+        embCalls[0].body.dimensions === 256 &&
+        (embCalls[1].body.input as string[]).length === 10 &&
+        !('dimensions' in embCalls[1].body) &&
+        (embCalls[2].body.input as string[]).length === 2 &&
+        !('dimensions' in embCalls[2].body) &&
+        embRes.vectors?.length === 12 &&
+        embRes.dim === 2 &&
+        normOk,
+      { embCallsCount: embCalls.length, vecCount: embRes.vectors?.length, vec0 },
+    );
+
+    let streamedText = '';
+    for await (const chunk of cloudRouter.chatStream({
+      stage: 'copilot',
+      messages: [{ role: 'user', content: 'hi' }],
+    })) {
+      streamedText += chunk;
+    }
+    const chatCall = capturedPayloads.find((p) => p.url.endsWith('/chat/completions'));
+    check(
+      'Chat 高级参数 top_p / max_completion_tokens 与 stream=false 非流式回退生效',
+      streamedText === 'non-stream-ok' &&
+        chatCall?.body.top_p === 0.85 &&
+        chatCall?.body.stream === false &&
+        chatCall?.body.max_completion_tokens === 256,
+      { streamedText, chatBody: chatCall?.body },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+// ── 常驻助手发起简历正文修改 Diff 提案（get_active_resume -> propose_resume_diff -> SSE action） ──
+{
+  let diffStep = 0;
+  let capturedStructureHasProject = false;
+  const copilotDiffMockLlm = {
+    mode: 'real' as const,
+    resolve: () => ({
+      stage: 'copilot' as const,
+      baseUrl: 'https://mock.local',
+      model: 'mock-copilot',
+      temperature: 0.2,
+      keySource: 'request' as const,
+      hasKey: true,
+      overridden: true,
+    }),
+    canEmbed: () => false,
+    status: () => [],
+    async chat(req: { messages: Array<{ role: string; content: unknown }> }) {
+      diffStep += 1;
+      if (diffStep === 1) {
+        return {
+          text: '',
+          toolCalls: [{ id: 'tc-r1', type: 'function' as const, function: { name: 'get_active_resume', arguments: '{}' } }],
+          stage: 'copilot' as const,
+          model: 'mock-copilot',
+          engine: 'openai_compatible' as const,
+          usage: { promptTokens: 10, completionTokens: 10 },
+        };
+      }
+      if (diffStep === 2) {
+        const lastTool = req.messages[req.messages.length - 1];
+        const contentStr = typeof lastTool?.content === 'string' ? lastTool.content : '';
+        capturedStructureHasProject = contentStr.includes('"itemId":"proj-1"') && contentStr.includes('"index":0');
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'tc-r2',
+              type: 'function' as const,
+              function: {
+                name: 'propose_resume_diff',
+                arguments: JSON.stringify({
+                  moduleKey: 'project',
+                  itemId: 'proj-1',
+                  fieldKey: 'highlights',
+                  bulletIndex: 0,
+                  suggestedValue: '检索治理：构建 BM25 + 向量双路召回与 RRF 融合，将评测集 Top-3 命中率提升至 [待补充真实数值]。',
+                  reason: '补齐技术动作与可验证评测口径，避免纯功能罗列。',
+                }),
+              },
+            },
+          ],
+          stage: 'copilot' as const,
+          model: 'mock-copilot',
+          engine: 'openai_compatible' as const,
+          usage: { promptTokens: 10, completionTokens: 10 },
+        };
+      }
+      return {
+        text: '已在下方为你生成项目经历第 1 条亮点的修改 Diff，点击「采纳」即可生成新版本。',
+        stage: 'copilot' as const,
+        model: 'mock-copilot',
+        engine: 'openai_compatible' as const,
+        usage: { promptTokens: 10, completionTokens: 10 },
+      };
+    },
+    async *chatStream() {
+      yield '已在下方生成修改 Diff。';
+    },
+    async embed() {
+      return { vectors: [], dim: 0, stage: 'embedding' as const, model: 'none', engine: 'stub' as const };
+    },
+  };
+
+  const diffRes = await chatCopilot({
+    req: {
+      method: 'POST',
+      path: '/copilot/chat',
+      query: {},
+      headers: {},
+      body: {
+        message: '帮我重写项目一的第 1 条亮点并给出修改 diff',
+        context: {
+          tab: 'resume',
+          activeResumeId: 'res-live-1',
+          activeResumeTitle: '秋招主简历',
+          activeResumeModules: {
+            schemaVersion: 2,
+            modules: [
+              {
+                moduleKey: 'project',
+                enabled: true,
+                entries: [
+                  {
+                    id: 'proj-1',
+                    moduleKey: 'project',
+                    title: '智能检索平台',
+                    fields: {
+                      name: '智能检索平台',
+                      highlights: '使用向量数据库实现了基础文档检索功能。',
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      params: {},
+    },
+    clientId: 'cid-cop-diff',
+    services: copilotServices,
+    llm: copilotDiffMockLlm,
+    interviewMode: 'practice',
+  });
+
+  let diffSse = '';
+  if (diffRes.stream) {
+    for await (const chunk of diffRes.stream) diffSse += chunk;
+  }
+  check(
+    '常驻助手支持 get_active_resume 结构化定位 -> propose_resume_diff 回填真实原文并推送 SSE Diff 提案',
+    capturedStructureHasProject &&
+      diffSse.includes('"action":{"type":"propose_resume_diff"') &&
+      diffSse.includes('"originalValue":"使用向量数据库实现了基础文档检索功能。"') &&
+      diffSse.includes('"bulletIndex":0') &&
+      diffSse.includes('data: [DONE]'),
+    { capturedStructureHasProject, diffSse: diffSse.slice(0, 500) },
+  );
+}
+
+/* ------------------------------------------- 19. 混合八股出题 × 前置判定包 × 特定追问 × 考点复盘 */
+{
+  const storedSessions = new Map<string, Record<string, unknown>>();
+  const storedQuestions = new Map<string, Array<Record<string, unknown>>>();
+  const baguRows = [
+    {
+      id: 'b-agent-idem',
+      client_id: 'public',
+      job_role: 'AI Agent 开发',
+      category: 'Agent 工程',
+      title: 'Agent 工具调用超时与写操作幂等保障如何设计？',
+      content_md:
+        '### Q1: Agent 工具调用超时与写操作幂等保障\n\n**考察点**：\n1. 超时预算与单步耗时分配\n2. client_request_id 幂等建单与状态反查\n\n**面试官更想听**：\n下游未提供反查接口时如何在编排层兜底\n\n**示例答案**：\n每次写操作分配唯一 client_request_id，重试前优先查询执行状态。',
+      source_doc: 'agent.md#q1',
+      storage_key: null,
+      embedding_json: null,
+      embedding_dim: null,
+    },
+    {
+      id: 'b-rag-rrf',
+      client_id: 'public',
+      job_role: 'AI Agent 开发',
+      category: 'RAG 检索',
+      title: '混合检索中 BM25 与向量检索如何通过 RRF 融合？',
+      content_md:
+        '### Q2: RRF 融合排序\n\n**考察点**：\n1. 基于倒数排名的无量纲融合 1/(k+rank)\n2. 双路召回截断阈值与性能权衡\n\n**面试官更想听**：\n为何不直接用原始 Cosine 与 BM25 分数相加\n\n**示例答案**：\nBM25 与余弦相似度量纲不同，RRF 用名次倒数消除尺度差异。',
+      source_doc: 'rag.md#q2',
+      storage_key: null,
+      embedding_json: null,
+      embedding_dim: null,
+    },
+  ];
+  const blendResumeModules: ResumeModules = {
+    schemaVersion: 2,
+    modules: [
+      {
+        moduleKey: 'project',
+        enabled: true,
+        entries: [
+          {
+            id: 'proj-agent',
+            moduleKey: 'project',
+            title: '工单 Agent 编排平台',
+            fields: {
+              name: '工单 Agent 编排平台',
+              stack: 'LangGraph, MCP Tool, 幂等状态机',
+              highlights: '设计工具调用超时重试与写操作防重状态确认机制',
+            },
+          },
+          {
+            id: 'proj-rag',
+            moduleKey: 'project',
+            title: '企业文档检索系统',
+            fields: {
+              name: '企业文档检索系统',
+              stack: 'BM25, 向量检索, RRF',
+              highlights: '实现 BM25 与向量混合检索 RRF 重排融合链路',
+            },
+          },
+        ],
+      },
+      {
+        moduleKey: 'skills',
+        enabled: true,
+        entries: [{ id: 'sk-1', moduleKey: 'skills', title: '技术栈', fields: { content: 'BM25 向量 RRF LangGraph' } }],
+      },
+    ],
+  };
+
+  const blendServices = {
+    ops: new MemoryOpStore(),
+    newId: (p: string) => `${p}-blend-1`,
+    targetJds: { async get() { return null; } },
+    personas: { async get() { return { target_role: 'AI Agent 开发', stage: '暑期实习' }; } },
+    resumes: {
+      async getVersion() {
+        return {
+          id: 'ver-blend-1',
+          resume_id: 'res-blend-1',
+          version_no: 1,
+          content_md: '',
+          sections_json: blendResumeModules,
+        };
+      },
+    },
+    knowledge: {
+      async listSkills() { return []; },
+      async listBaguForSearch() { return baguRows; },
+      async getBagu(_cid: string, id: string) { return baguRows.find((b) => b.id === id) ?? null; },
+    },
+    interviews: {
+      async createSessionWithQuestions(session: Record<string, unknown>, questions: Array<Record<string, unknown>>) {
+        storedSessions.set(String(session.id), { ...session, created_at: '2026-11-24T00:00:00Z' });
+        storedQuestions.set(String(session.id), questions.map((q) => ({ ...q })));
+        return { session: storedSessions.get(String(session.id))!, questions: storedQuestions.get(String(session.id))! };
+      },
+      async getSession(_cid: string, sid: string) {
+        const s = storedSessions.get(sid);
+        if (!s) return null;
+        return { session: s, questions: storedQuestions.get(sid) ?? [] };
+      },
+      async updateSession(_cid: string, sid: string, patch: Record<string, unknown>) {
+        const cur = storedSessions.get(sid);
+        if (!cur) return null;
+        const next = { ...cur, ...patch };
+        storedSessions.set(sid, next);
+        return next;
+      },
+      async updateQuestion(_cid: string, sid: string, qid: string, patch: Record<string, unknown>) {
+        const list = storedQuestions.get(sid) ?? [];
+        const idx = list.findIndex((q) => q.id === qid);
+        if (idx < 0) return null;
+        list[idx] = { ...list[idx], ...patch };
+        return list[idx];
+      },
+    },
+  } as unknown as Services;
+
+  let followupCalls = 0;
+  let capturedFollowupUserPrompt = '';
+  let capturedEvalSysPrompt = '';
+  let evalCallCount = 0;
+
+  const blendLlm = {
+    canEmbed: () => false,
+    async chat(req: { stage: string; messages: Array<{ role: string; content: string }>; meta?: Record<string, unknown> }) {
+      const kind = req.meta?.kind;
+      if (kind === 'prepare') {
+        const isProj = req.meta?.questionType === 'project';
+        return {
+          engine: 'test',
+          model: 'mock',
+          text: JSON.stringify(
+            isProj
+              ? {
+                  stem: '在你的「工单 Agent 编排平台」中，如果调用创建工单工具超时，直接重试有什么风险？你怎么确认状态？',
+                  keyPoints: ['识别外部写操作超时但副作用已生效的竞态风险', '使用 client_request_id 反查执行状态防重建单'],
+                  followupTriggers: ['只答超时重发而未讲下游无反查接口时的兜底'],
+                  referenceAnswerMd: '在编排层对每个写动作分配幂等 client_request_id，重试前先查询执行态。',
+                  usedBaguIds: ['b-agent-idem'],
+                  baguFocusAngles: [{ chunkId: 'b-agent-idem', focusAngle: '借项目超时重试考察写工具幂等状态确认' }],
+                }
+              : {
+                  stem: '线上混合检索同时用 BM25 和向量召回，为什么不用原始分相加而改用 RRF？',
+                  keyPoints: ['BM25 与 Cosine 量纲不同无法直接线性相加', 'RRF 通过 1/(k+rank) 平滑排名融合'],
+                  followupTriggers: ['只说公式未讲 k 值平滑作用'],
+                  usedBaguIds: ['b-rag-rrf'],
+                  baguFocusAngles: [{ chunkId: 'b-rag-rrf', focusAngle: '混合检索排序融合尺度差异' }],
+                },
+          ),
+        };
+      }
+      if (kind === 'followup') {
+        followupCalls += 1;
+        capturedFollowupUserPrompt = String(req.messages[1]?.content ?? '');
+        return {
+          engine: 'test',
+          model: 'mock',
+          text:
+            followupCalls === 1
+              ? JSON.stringify({ action: 'FOLLOW_UP', stem: '如果下游系统本身没提供按请求号反查接口，编排层还能怎么兜底？' })
+              : JSON.stringify({ action: 'NEXT_QUESTION', stem: '' }),
+        };
+      }
+      if (kind === 'evaluate') {
+        evalCallCount += 1;
+        capturedEvalSysPrompt = String(req.messages[0]?.content ?? '');
+        return {
+          engine: 'test',
+          model: 'mock',
+          text: JSON.stringify({
+            score: 8.5,
+            maxScore: 10,
+            hitPoints: ['准确解释幂等键防重与编排层状态表补偿'],
+            missedPoints: ['超时预算分配未展开'],
+            topicMastery: [{ chunkId: 'b-agent-idem', mastered: true, note: '追问后已补齐下游无反查接口时的状态表兜底' }],
+            recommendMistake: false,
+          }),
+        };
+      }
+      return { engine: 'test', model: 'mock', text: '{}' };
+    },
+  } as unknown as Parameters<typeof prepareInterviewQuestion>[0]['llm'];
+
+  const createdResp = (await createInterview({
+    req: {
+      method: 'POST',
+      path: '/interviews',
+      query: {},
+      headers: {},
+      body: { resumeVersionId: 'ver-blend-1', mode: 'strict', jobRole: 'AI Agent 开发', questionCount: 5, followupLimit: 2 },
+      params: {},
+    },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as {
+    status: number;
+    body: {
+      session: { id: string };
+      questions: Array<{ id: string; seqIndex: number; questionType: string; sourceTrace: Record<string, unknown> }>;
+    };
+  };
+  const createdBody = createdResp.body;
+  const sidBlend = createdBody.session.id;
+  const rawSlots = storedQuestions.get(sidBlend) ?? [];
+  const rawStyles = rawSlots.map((q) => (q.source_trace_json as Record<string, unknown>).questionStyle);
+
+  const prepProj = (await prepareInterviewQuestion({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { op_id: 'prep-blend-q1' }, params: { sid: sidBlend, qid: `${sidBlend}:q1` } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as { question: { sourceTrace: Record<string, unknown> } };
+
+  const prepDirect = (await prepareInterviewQuestion({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { op_id: 'prep-blend-q5' }, params: { sid: sidBlend, qid: `${sidBlend}:q5` } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as { engine: string; question: { mainQuestion: string } };
+
+  const ansRound1 = (await submitInterviewAnswer({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { question_id: `${sidBlend}:q1`, content: '我们直接对工具加了个超时重试机制。', op_id: 'ans-b-1' }, params: { sid: sidBlend } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as { action: string; followupRound?: number };
+
+  const ansRound2 = (await submitInterviewAnswer({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { question_id: `${sidBlend}:q1`, content: '若无反查接口则在编排层写本地执行流水表配合人工告警核对。', op_id: 'ans-b-2' }, params: { sid: sidBlend } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as { action: string; fuseHit: boolean };
+
+  // Q4 验证「明确不会」0 LLM 调用直接推进
+  const followupCallsBeforeGaveUp = followupCalls;
+  await prepareInterviewQuestion({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { op_id: 'prep-blend-q4' }, params: { sid: sidBlend, qid: `${sidBlend}:q4` } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  });
+  const gaveUpRes = (await submitInterviewAnswer({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { question_id: `${sidBlend}:q4`, content: '不太清楚', op_id: 'ans-b-gaveup' }, params: { sid: sidBlend } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as { action: string; fuseHit: boolean };
+
+  const evalRes = (await evaluateInterviewQuestion({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { op_id: 'eval-b-q1' }, params: { sid: sidBlend, qid: `${sidBlend}:q1` } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'strict',
+  })) as {
+    evalResult: {
+      score: number;
+      standardAnswerMd: string;
+      questionStyle?: string;
+      linkedBaguTopics?: Array<{ chunkId: string; mastered?: boolean; focusAngle?: string }>;
+    };
+  };
+
+  // Q4 未追问且为「不太清楚」，再验证跳过零 LLM 快路：将 Q4 设为 skipped 后批改
+  rawSlots[3].is_skipped = true;
+  const evalCallsBeforeSkip = evalCallCount;
+  const evalSkipRes = (await evaluateInterviewQuestion({
+    req: { method: 'POST', path: '', query: {}, headers: {}, body: { op_id: 'eval-b-q4-skip' }, params: { sid: sidBlend, qid: `${sidBlend}:q4` } },
+    clientId: 'cid-blend',
+    services: blendServices,
+    llm: blendLlm,
+    interviewMode: 'practice',
+  })) as { engine: string; evalResult: { score: number; linkedBaguTopics?: Array<{ mastered?: boolean }> } };
+
+  check(
+    '模拟面试新架构：50/30/20混合排题 + 项目融合八股_pack隔离泄题 + 特定条件追问与放弃短路 + 复用答案极速批改与考点掌握度写回',
+    rawStyles.includes('project_blend') &&
+      rawStyles.includes('bagu_scenario') &&
+      rawStyles.includes('direct_original') &&
+      String(rawSlots[0].source_trace_json && (rawSlots[0].source_trace_json as Record<string, unknown>).resumeSection).includes('工单') &&
+      String(rawSlots[1].source_trace_json && (rawSlots[1].source_trace_json as Record<string, unknown>).resumeSection).includes('检索') &&
+      !('_pack' in createdBody.questions[0].sourceTrace) &&
+      !('_pack' in prepProj.question.sourceTrace) &&
+      Boolean((rawSlots[0].source_trace_json as Record<string, unknown>)._pack) &&
+      prepDirect.engine === 'bagu_direct' &&
+      ansRound1.action === 'FOLLOW_UP' &&
+      ansRound1.followupRound === 1 &&
+      capturedFollowupUserPrompt.includes('[面试官·追问#1]') &&
+      ansRound2.action === 'NEXT_QUESTION' &&
+      ansRound2.fuseHit === false &&
+      followupCalls === followupCallsBeforeGaveUp &&
+      gaveUpRes.action === 'NEXT_QUESTION' &&
+      capturedEvalSysPrompt.includes('严禁输出 standardAnswerMd') &&
+      evalRes.evalResult.score === 8.5 &&
+      evalRes.evalResult.questionStyle === 'project_blend' &&
+      evalRes.evalResult.standardAnswerMd.includes('关联八股核心参考') &&
+      evalRes.evalResult.linkedBaguTopics?.[0]?.chunkId === 'b-agent-idem' &&
+      evalRes.evalResult.linkedBaguTopics?.[0]?.mastered === true &&
+      evalSkipRes.engine === 'pack_fast_skip' &&
+      evalSkipRes.evalResult.score === 0 &&
+      evalCallCount === evalCallsBeforeSkip,
+    {
+      rawStyles,
+      prepDirectEngine: prepDirect.engine,
+      ansRound1,
+      ansRound2,
+      gaveUpRes,
+      evalResult: evalRes.evalResult,
+      evalSkipRes,
+    },
+  );
+}
 
 console.log(failures === 0 ? '[unit] 全部通过' : `[unit] ${failures} 项未通过`);
 process.exit(failures === 0 ? 0 : 1);

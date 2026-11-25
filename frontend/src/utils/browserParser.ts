@@ -10,6 +10,12 @@ export interface ScannedPageImage {
   dataUrl: string;
 }
 
+export interface ParsedPageChunk {
+  page: number;
+  channel: ParseChannel;
+  markdown: string;
+}
+
 export interface ParsedFile {
   markdown: string;
   channel: ParseChannel;
@@ -17,6 +23,8 @@ export interface ParsedFile {
   /** 有文本层的页数，与 pageCount 不等即说明存在扫描页 */
   textPages: number;
   scannedPages: ScannedPageImage[];
+  /** 按真实页码记录各页通道与正文，混合型 PDF 视觉转写后据此按页序合并，绝不覆盖数字页 */
+  pageChunks?: ParsedPageChunk[];
   warnings: string[];
 }
 
@@ -163,31 +171,37 @@ async function parsePdf(file: File): Promise<ParsedFile> {
     const hasText = md.replace(/\s/g, '').length >= SCANNED_PAGE_CHAR_THRESHOLD;
     const multiCol = hasText && detectMultiColumn(rawItems, vp.width);
     pages.push({ md, hasText, multiCol });
-    if ((!hasText || multiCol) && scannedPages.length < MAX_RENDER_PAGES) {
+  }
+  const needsVision = pages.some((p) => !p.hasText || p.multiCol);
+
+  if (needsVision) {
+    const renderLimit = Math.min(doc.numPages, MAX_RENDER_PAGES);
+    for (let no = 1; no <= renderLimit; no += 1) {
+      const page = await doc.getPage(no);
       scannedPages.push({ page: no, dataUrl: await renderPageToDataUrl(page as never) });
     }
   }
   await doc.cleanup();
 
-  const textPages = pages.filter((p) => p.hasText && !p.multiCol).length;
+  const textPages = needsVision ? 0 : pages.length;
   const multiColPages = pages.filter((p) => p.multiCol).length;
-  const visionNeeded = pages.length - textPages;
-  const skippedScan = visionNeeded - scannedPages.length;
+  const skippedScan = needsVision ? Math.max(0, pages.length - scannedPages.length) : 0;
   if (skippedScan > 0) {
     warnings.push(`另有 ${skippedScan} 页未渲染（单次视觉通道最多导出 ${MAX_RENDER_PAGES} 页）`);
   }
-  if (multiColPages > 0) {
-    warnings.push(`检测到 ${multiColPages} 页为双栏排版，已自动切换视觉通道以防文字串行`);
-  }
-  if (pages.filter((p) => p.hasText).length === 0) {
-    warnings.push('整份 PDF 没有文本层，判定为扫描件：建议使用视觉模型转写后再确认');
-  } else if (scannedPages.length > 0 && multiColPages === 0) {
-    warnings.push(`${visionNeeded} 页无文本层，已渲染为页面图交给视觉通道`);
+  if (needsVision) {
+    if (pages.every((p) => !p.hasText)) {
+      warnings.push('整份 PDF 没有文本层，已整份切换视觉模型统一识别');
+    } else if (multiColPages > 0) {
+      warnings.push(`检测到 ${multiColPages} 页双栏排版，已整份切换视觉模型统一识别以防文字串行`);
+    } else {
+      warnings.push('检测到混合文本与扫描页，已整份切换视觉模型统一识别以保证版面连贯');
+    }
   }
 
   return {
-    markdown: pages.map((p) => p.md).filter(Boolean).join('\n\n'),
-    channel: visionNeeded === 0 ? 'native' : 'vision_api',
+    markdown: needsVision ? '' : pages.map((p) => p.md).filter(Boolean).join('\n\n'),
+    channel: needsVision ? 'vision_api' : 'native',
     pageCount: pages.length,
     textPages,
     scannedPages,
@@ -254,6 +268,43 @@ async function parseImage(file: File): Promise<ParsedFile> {
     textPages: 0,
     scannedPages: [{ page: 1, dataUrl }],
     warnings: ['图片没有文本层，点击「视觉模型转写」或手动粘贴正文后再确认'],
+  };
+}
+
+export function isImageFile(file: File): boolean {
+  return IMAGE_EXT.test(file.name);
+}
+
+export async function parseImages(files: File[]): Promise<ParsedFile> {
+  const valid = files.filter((f) => IMAGE_EXT.test(f.name));
+  const picked = valid.slice(0, MAX_RENDER_PAGES);
+  const warnings: string[] = [];
+  if (valid.length > MAX_RENDER_PAGES) {
+    warnings.push(`单次最多合并 ${MAX_RENDER_PAGES} 张图片，其余 ${valid.length - MAX_RENDER_PAGES} 张已忽略`);
+  }
+  const scannedPages: ScannedPageImage[] = [];
+  for (let i = 0; i < picked.length; i += 1) {
+    const rawUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error(`图片 ${picked[i].name} 读取失败`));
+      reader.readAsDataURL(picked[i]);
+    });
+    const dataUrl = await compressImageDataUrl(rawUrl);
+    scannedPages.push({ page: i + 1, dataUrl });
+  }
+  warnings.push(
+    scannedPages.length > 1
+      ? `已加载 ${scannedPages.length} 页图像，点击「视觉模型转写」合并为一份 Markdown`
+      : '图片没有文本层，点击「视觉模型转写」或手动粘贴正文后再确认',
+  );
+  return {
+    markdown: '',
+    channel: 'vision_api',
+    pageCount: scannedPages.length,
+    textPages: 0,
+    scannedPages,
+    warnings,
   };
 }
 

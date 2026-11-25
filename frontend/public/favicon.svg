@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#25293a"/>
+      <stop offset="100%" stop-color="#10121b"/>
+    </linearGradient>
+    <linearGradient id="ring-outer" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c4cbff"/>
+      <stop offset="55%" stop-color="#9fa8f8"/>
+      <stop offset="100%" stop-color="#6c76d8"/>
+    </linearGradient>
+    <linearGradient id="ring-mid" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d8dff2" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#818ca6" stop-opacity="0.4"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="32" cy="32" r="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f5c48c" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#f3bd82" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#f3bd82" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.5"/>
+  <path d="M 38.34 8.34 A 24.5 24.5 0 0 1 38.34 55.66" stroke="url(#ring-outer)" stroke-width="3.4"/>
+  <path d="M 25.66 55.66 A 24.5 24.5 0 0 1 25.66 8.34" stroke="url(#ring-outer)" stroke-width="3.4"/>
+  <path d="M 37.99 15.56 A 17.5 17.5 0 0 1 37.99 48.44" stroke="url(#ring-mid)" stroke-width="2.8"/>
+  <path d="M 26.01 48.44 A 17.5 17.5 0 0 1 26.01 15.56" stroke="url(#ring-mid)" stroke-width="2.8"/>
+  <path d="M 37.25 22.91 A 10.5 10.5 0 0 1 37.25 41.09" stroke="#cfd7ec" stroke-opacity="0.75" stroke-width="2.3"/>
+  <path d="M 26.75 41.09 A 10.5 10.5 0 0 1 26.75 22.91" stroke="#cfd7ec" stroke-opacity="0.75" stroke-width="2.3"/>
+  <path d="M 32 5 L 28.6 25.2 L 32 27.6 Z" fill="#f3f6ff"/>
+  <path d="M 32 5 L 35.4 25.2 L 32 27.6 Z" fill="#828da8"/>
+  <path d="M 32 59 L 28.6 38.8 L 32 36.4 Z" fill="#f3f6ff"/>
+  <path d="M 32 59 L 35.4 38.8 L 32 36.4 Z" fill="#828da8"/>
+  <circle cx="32" cy="32" r="9.5" fill="url(#glow)"/>
+  <circle cx="32" cy="32" r="3.6" fill="#f5c48c"/>
+  <circle cx="31.2" cy="31.1" r="1.2" fill="#fff5e6" fill-opacity="0.85"/>
+</svg>

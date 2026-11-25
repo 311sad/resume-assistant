@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ChevronDown, ChevronRight, FileUp, Search, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Cpu, FileUp, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import { ExperienceCollectionWorkspace } from '../components/ExperienceCollectionWorkspace';
 import { groupExemplarsByDoc } from '../domain/exemplarDocs';
@@ -19,7 +19,7 @@ interface KnowledgeCenterPageProps {
   onDeleteCollection: (id: string) => void;
   onImportPostToCollection: (collectionId: string) => void;
   onLaunchSkillInterview: (collectionId: string) => void;
-  onLaunchOriginalPractice: (collectionId: string) => void;
+  onLaunchOriginalPractice: (postId: string) => void;
   baguChunks: BaguChunk[];
   targetJds: TargetJd[];
   activeJdId: string;
@@ -30,6 +30,11 @@ interface KnowledgeCenterPageProps {
   onOpenImportAsset: (assetType: '模范简历' | '大厂面经' | '八股文切片' | '目标JD') => void;
   backendLive?: boolean;
   canUseSkillApi?: boolean;
+  canUseEmbeddingApi?: boolean;
+  embeddingSyncing?: boolean;
+  embeddingProgressLabel?: string;
+  onSyncEmbeddings?: (scope?: 'all' | 'bagu' | 'exemplars') => void;
+  onOpenModelConfig?: () => void;
   modelConfig?: ModelConfigMap;
 }
 
@@ -41,10 +46,6 @@ const IMPORT_LABEL: Record<AssetTab, '模范简历' | '大厂面经' | '八股�
   bagu: '八股文切片',
   jd: '目标JD',
 };
-
-function distinct<T>(items: T[]): T[] {
-  return [...new Set(items)];
-}
 
 export function KnowledgeCenterPage({
   exemplars,
@@ -68,10 +69,14 @@ export function KnowledgeCenterPage({
   onOpenImportAsset,
   backendLive = false,
   canUseSkillApi = false,
+  canUseEmbeddingApi = false,
+  embeddingSyncing = false,
+  embeddingProgressLabel = '',
+  onSyncEmbeddings,
+  onOpenModelConfig,
   modelConfig,
 }: KnowledgeCenterPageProps) {
   const [subTab, setSubTab] = useState<AssetTab>('exemplars');
-  const [roleFilter, setRoleFilter] = useState<string>('全部');
   const [selectedExemplarDocId, setSelectedExemplarDocId] = useState<string>('');
   const [baguSelection, setBaguSelection] = useState<{ role: string; category: string } | null>(null);
   const [baguTreeQuery, setBaguTreeQuery] = useState('');
@@ -92,7 +97,7 @@ export function KnowledgeCenterPage({
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      const targetRole = roleFilter !== '全部' ? roleFilter : defaultJobRole || 'AI Agent 开发';
+      const targetRole = defaultJobRole || 'AI Agent 开发';
       void api.knowledge
         .searchBagu({ query: q, job_role: targetRole, top_k: 12 }, modelConfig)
         .then((res) => {
@@ -109,38 +114,17 @@ export function KnowledgeCenterPage({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [baguQuery, backendLive, roleFilter, defaultJobRole, modelConfig]);
+  }, [baguQuery, backendLive, defaultJobRole, modelConfig]);
 
   const exemplarDocs = useMemo(() => groupExemplarsByDoc(exemplars), [exemplars]);
 
-  const jobRoles = useMemo(
-    () =>
-      distinct([
-        ...exemplarDocs.map((e) => e.jobRole),
-        ...baguChunks.map((b) => b.jobRole),
-        ...skills.map((s) => s.jobRole),
-        ...targetJds.map((j) => j.jobRole),
-      ]).filter(Boolean),
-    [baguChunks, exemplarDocs, skills, targetJds],
-  );
-
-  const matchRole = (role: string) => roleFilter === '全部' || role === roleFilter;
-
-  const roleExemplarDocs = useMemo(
-    () => exemplarDocs.filter((doc) => matchRole(doc.jobRole)),
-    [exemplarDocs, roleFilter],
-  );
   const activeExemplarDoc =
-    roleExemplarDocs.find((doc) => doc.docId === selectedExemplarDocId) ?? roleExemplarDocs[0] ?? null;
-
-  const roleSkills = useMemo(() => skills.filter((s) => matchRole(s.jobRole)), [skills, roleFilter]);
-  const roleJds = useMemo(() => targetJds.filter((j) => matchRole(j.jobRole)), [targetJds, roleFilter]);
-  const roleBagu = useMemo(() => baguChunks.filter((b) => matchRole(b.jobRole)), [baguChunks, roleFilter]);
+    exemplarDocs.find((doc) => doc.docId === selectedExemplarDocId) ?? exemplarDocs[0] ?? null;
 
   const baguTreeGroups = useMemo(() => {
     const q = baguTreeQuery.trim().toLowerCase();
     const roleMap = new Map<string, Map<string, number>>();
-    for (const chunk of roleBagu) {
+    for (const chunk of baguChunks) {
       const role = chunk.jobRole || '通用';
       if (!roleMap.has(role)) roleMap.set(role, new Map());
       const catMap = roleMap.get(role)!;
@@ -162,12 +146,12 @@ export function KnowledgeCenterPage({
       }
     }
     return groups;
-  }, [baguTreeQuery, roleBagu]);
+  }, [baguTreeQuery, baguChunks]);
 
   const baguSearch = useMemo(() => {
     if (!baguQuery.trim()) return null;
-    return searchBagu(baguChunks, baguQuery, { jobRole: roleFilter, topK: 12 });
-  }, [baguChunks, baguQuery, roleFilter]);
+    return searchBagu(baguChunks, baguQuery, { topK: 12 });
+  }, [baguChunks, baguQuery]);
 
   const baguScoreById = useMemo(() => {
     const map = new Map<string, { score: number; matched: string[] }>();
@@ -181,13 +165,13 @@ export function KnowledgeCenterPage({
 
   const visibleBagu = useMemo(() => {
     const byCategory = !baguSelection
-      ? roleBagu
-      : roleBagu.filter((b) => (b.jobRole || '通用') === baguSelection.role && b.category === baguSelection.category);
+      ? baguChunks
+      : baguChunks.filter((b) => (b.jobRole || '通用') === baguSelection.role && b.category === baguSelection.category);
     if (!baguSearch) return byCategory;
     return [...byCategory]
       .filter((b) => baguScoreById.has(b.id))
       .sort((a, b) => (baguScoreById.get(b.id)!.score ?? 0) - (baguScoreById.get(a.id)!.score ?? 0));
-  }, [baguSelection, roleBagu, baguScoreById, baguSearch]);
+  }, [baguSelection, baguChunks, baguScoreById, baguSearch]);
 
   return (
     <div className="interview-shell view-animate">
@@ -214,38 +198,56 @@ export function KnowledgeCenterPage({
               </button>
             ))}
           </div>
-
-          {jobRoles.length > 1 ? (
-            <select
-              className="select"
-              style={{ width: 156 }}
-              aria-label="按岗位筛选"
-              value={roleFilter}
-              onChange={(e) => {
-                setRoleFilter(e.target.value);
-                setBaguSelection(null);
-              }}
-            >
-              <option value="全部">全部岗位</option>
-              {jobRoles.map((role) => (
-                <option key={role} value={role}>
-                  {role}
-                </option>
-              ))}
-            </select>
-          ) : null}
         </div>
 
         {subTab !== 'skills' ? (
-          <button type="button" className="btn btn-primary" onClick={() => onOpenImportAsset(IMPORT_LABEL[subTab])}>
-            <FileUp size={14} aria-hidden="true" />
-            <span>导入{IMPORT_LABEL[subTab]}</span>
-          </button>
+          <div className="toolbar-group">
+            {(subTab === 'bagu' || subTab === 'exemplars') && backendLive ? (() => {
+              const targetPending =
+                subTab === 'bagu'
+                  ? baguChunks.filter((b) => !b.embeddingReady).length
+                  : exemplars.filter((e) => e.moduleKey !== 'full_resume' && !e.embeddingReady).length;
+              const targetTotal =
+                subTab === 'bagu'
+                  ? baguChunks.length
+                  : exemplars.filter((e) => e.moduleKey !== 'full_resume').length;
+              if (targetTotal === 0) return null;
+              return (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={embeddingSyncing || (targetPending === 0 && canUseEmbeddingApi)}
+                  onClick={() => {
+                    if (!canUseEmbeddingApi) {
+                      onOpenModelConfig?.();
+                      return;
+                    }
+                    onSyncEmbeddings?.(subTab === 'bagu' ? 'bagu' : 'exemplars');
+                  }}
+                >
+                  <Cpu size={14} aria-hidden="true" />
+                  <span>
+                    {embeddingSyncing
+                      ? embeddingProgressLabel || '向量化中…'
+                      : targetPending === 0
+                        ? `已全部向量化 (${targetTotal})`
+                        : canUseEmbeddingApi
+                          ? `统一向量化 (${targetPending})`
+                          : `待向量化 (${targetPending})`}
+                  </span>
+                </button>
+              );
+            })() : null}
+            <button type="button" className="btn btn-primary" onClick={() => onOpenImportAsset(IMPORT_LABEL[subTab])}>
+              <FileUp size={14} aria-hidden="true" />
+              <span>导入{IMPORT_LABEL[subTab]}</span>
+            </button>
+          </div>
         ) : null}
       </div>
 
       {subTab === 'exemplars' ? (
-        roleExemplarDocs.length === 0 ? (
+        exemplarDocs.length === 0 ? (
           <div className="page-container">
             <div className="page-inner">
               {assetNote ? (
@@ -267,7 +269,7 @@ export function KnowledgeCenterPage({
           <div className="bagu-split">
             <aside className="bagu-sidebar" aria-label="模范简历清单">
               <nav className="bagu-tree">
-                {roleExemplarDocs.map((doc) => {
+                {exemplarDocs.map((doc) => {
                   const active = activeExemplarDoc?.docId === doc.docId;
                   return (
                     <button
@@ -338,7 +340,12 @@ export function KnowledgeCenterPage({
                       <div className="exemplar-chunks-list">
                         {activeExemplarDoc.recallChunks.map((chunk) => (
                           <div key={chunk.id} className="exemplar-chunk-item">
-                            <span className="chip chip-accent">{chunk.moduleLabel}</span>
+                            <div className="toolbar-group">
+                              <span className="chip chip-accent">{chunk.moduleLabel}</span>
+                              <span className={`chip ${chunk.embeddingReady ? 'chip-success' : ''}`}>
+                                {chunk.embeddingReady ? '已向量化' : '仅文本'}
+                              </span>
+                            </div>
                             <div className="md-compact">
                               <ReactMarkdown remarkPlugins={[remarkGfm]}>{chunk.contentMd}</ReactMarkdown>
                             </div>
@@ -360,7 +367,7 @@ export function KnowledgeCenterPage({
         )
       ) : subTab === 'skills' ? (
         <ExperienceCollectionWorkspace
-          collections={roleSkills}
+          collections={skills}
           defaultJobRole={defaultJobRole}
           assetNote={assetNote}
           onCreateCollection={onCreateCollection}
@@ -405,14 +412,14 @@ export function KnowledgeCenterPage({
                 onClick={() => setBaguSelection(null)}
               >
                 <span className="bagu-tree-label">全部</span>
-                <span className="bagu-tree-count">{roleBagu.length}</span>
+                <span className="bagu-tree-count">{baguChunks.length}</span>
               </button>
 
               {baguTreeGroups.length === 0 ? (
                 <div className="bagu-tree-empty">无匹配分组</div>
               ) : (
                 baguTreeGroups.map((group) => {
-                  const showRoleHeader = roleFilter === '全部' && baguTreeGroups.length > 1;
+                  const showRoleHeader = baguTreeGroups.length > 1;
                   const isCollapsed = showRoleHeader && !baguTreeQuery.trim() && Boolean(collapsedRoles[group.role]);
                   return (
                     <div key={group.role} className="bagu-tree-group">
@@ -477,7 +484,7 @@ export function KnowledgeCenterPage({
               <div className="list-head" style={{ marginBottom: 0 }}>
                 <div className="toolbar-group">
                   <span className="list-head-title">{baguSelection ? baguSelection.category : '全部题目'}</span>
-                  {baguSelection && roleFilter === '全部' ? (
+                  {baguSelection ? (
                     <span className="meta-mono">{baguSelection.role}</span>
                   ) : null}
                   <span className="meta-mono">{visibleBagu.length} 题</span>
@@ -568,8 +575,13 @@ export function KnowledgeCenterPage({
                               <span className="meta-mono">{chunk.category}</span>
                             </td>
                           ) : null}
-                          <td style={{ width: 210 }}>
-                            <span className="meta-mono">{chunk.sourceDoc}</span>
+                          <td style={{ width: 230 }}>
+                            <div className="toolbar-group" style={{ justifyContent: 'space-between', gap: 'var(--space-xs)' }}>
+                              <span className="meta-mono">{chunk.sourceDoc}</span>
+                              <span className={`chip ${chunk.embeddingReady ? 'chip-success' : ''}`}>
+                                {chunk.embeddingReady ? '已向量化' : '仅文本'}
+                              </span>
+                            </div>
                           </td>
                           {baguSearch ? (
                             <td style={{ width: 130 }}>
@@ -606,7 +618,8 @@ export function KnowledgeCenterPage({
 
           {subTab === 'jd' ? (
             <>
-              {roleJds.length === 0 ? (
+              <p className="jd-source-note">内容来源网络，用户可自行导入</p>
+              {targetJds.length === 0 ? (
                 <div className="empty-state">
                   <span>暂无目标 JD</span>
                   <button type="button" className="btn btn-primary" onClick={() => onOpenImportAsset('目标JD')}>
@@ -616,7 +629,7 @@ export function KnowledgeCenterPage({
                 </div>
               ) : (
                 <div className="skill-grid">
-                  {roleJds.map((jd) => {
+                  {targetJds.map((jd) => {
                     const isActive = jd.id === activeJdId;
                     const isEditing = editingJdId === jd.id;
                     return (

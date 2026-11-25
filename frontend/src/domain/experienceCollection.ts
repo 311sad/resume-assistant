@@ -105,6 +105,22 @@ export interface OriginalQuestionRef {
   postTitle: string;
 }
 
+/** 单篇面经的去重原题：优先用已维护的 questions，缺失时从正文提取 */
+export function collectPostQuestions(post: InterviewExperiencePost): OriginalQuestionRef[] {
+  const seen = new Set<string>();
+  const list: OriginalQuestionRef[] = [];
+  const questions = post.questions.length > 0 ? post.questions : extractOriginalQuestions(post.contentMd);
+  for (const raw of questions) {
+    const cleaned = raw.trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({ question: cleaned, postId: post.id, postTitle: post.title });
+  }
+  return list;
+}
+
 /** 收集某个面经集（或指定几篇面经）下的全部去重原题 */
 export function collectOriginalQuestions(
   collection: InterviewSkill,
@@ -116,14 +132,11 @@ export function collectOriginalQuestions(
 
   for (const post of collection.posts ?? []) {
     if (allow && !allow.has(post.id)) continue;
-    const qs = post.questions.length > 0 ? post.questions : extractOriginalQuestions(post.contentMd);
-    for (const q of qs) {
-      const cleaned = q.trim();
-      if (!cleaned) continue;
-      const key = cleaned.toLowerCase();
+    for (const ref of collectPostQuestions(post)) {
+      const key = ref.question.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      list.push({ question: cleaned, postId: post.id, postTitle: post.title });
+      list.push(ref);
     }
   }
   return list;
@@ -177,6 +190,11 @@ export function distillSkillFromPosts(collection: InterviewSkill): InterviewSkil
     followupRules.push('先问核心原理与架构选型，再针对薄弱点追问边界条件与异常处理');
   }
 
+  const questionExamples = allQuestions
+    .filter((q) => q.question.length >= 12)
+    .slice(0, 4)
+    .map((q) => q.question);
+
   const rawExcerpt = posts
     .map((p) => `【${p.title}】${p.contentMd.trim() || p.questions.join('；')}`)
     .join('\n\n')
@@ -191,6 +209,7 @@ export function distillSkillFromPosts(collection: InterviewSkill): InterviewSkil
     styleTone,
     followupRules,
     hotTopics,
+    questionExamples,
     rawExcerpt,
   };
 }

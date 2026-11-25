@@ -2,13 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BookOpenCheck, CheckCircle2, Lock, Play, Send, SkipForward } from 'lucide-react';
+import { GlassSelect } from '../components/GlassSelect';
 import { api, newOpId } from '../api/client';
-import { collectOriginalQuestions } from '../domain/experienceCollection';
+import { collectPostQuestions } from '../domain/experienceCollection';
 import {
   DEFAULT_FOLLOWUP_LIMIT,
+  MAX_MAIN_QUESTIONS,
   currentQuestionIndex,
   evaluateQuestion,
   finalizeSession,
+  isAskedQuestion,
   markViewedAnalysis,
   planOriginalQuestionSlots,
   planQuestionSlots,
@@ -25,6 +28,7 @@ import {
   InterviewSession,
   InterviewSkill,
   InterviewSourceMode,
+  LinkedBaguEvalItem,
   ModelConfigMap,
   PracticeFlag,
   ResumeVersion,
@@ -35,7 +39,7 @@ import {
 export interface InterviewLaunchPreset {
   sourceMode: InterviewSourceMode;
   skillId?: string;
-  collectionId?: string;
+  postId?: string;
   nonce: number;
 }
 
@@ -102,22 +106,21 @@ export function MockInterviewPage({
   ensureResumeVersionOnServer,
 }: MockInterviewPageProps) {
   const distilledSkills = useMemo(() => skills.filter((s) => s.skillGenerated), [skills]);
-  const collectionsWithQuestions = useMemo(
+  /** 原题练习以单篇面经为单位；面经集只提供出处、公司与岗位归属 */
+  const practicePosts = useMemo(
     () =>
-      skills
-        .map((col) => ({ col, questions: collectOriginalQuestions(col) }))
-        .filter((item) => item.questions.length > 0),
+      skills.flatMap((col) =>
+        (col.posts ?? [])
+          .map((post) => ({ col, post, questions: collectPostQuestions(post) }))
+          .filter((item) => item.questions.length > 0),
+      ),
     [skills],
   );
 
   const [sourceMode, setSourceMode] = useState<InterviewSourceMode>('skill_project');
   const [selectedVersionId, setSelectedVersionId] = useState(versions[versions.length - 1]?.id ?? '');
-  const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>(() =>
-    distilledSkills.slice(0, 1).map((s) => s.id),
-  );
-  const [selectedCollectionId, setSelectedCollectionId] = useState<string>(
-    collectionsWithQuestions[0]?.col.id ?? '',
-  );
+  const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
+  const [selectedPostId, setSelectedPostId] = useState<string>(practicePosts[0]?.post.id ?? '');
   const [questionCount, setQuestionCount] = useState(4);
   const [followupLimit, setFollowupLimit] = useState(DEFAULT_FOLLOWUP_LIMIT);
   const [currentIdx, setCurrentIdx] = useState(() => currentQuestionIndex(questions));
@@ -126,7 +129,16 @@ export function MockInterviewPage({
   const [notice, setNotice] = useState('');
   const [busyAction, setBusyAction] = useState<'' | 'starting' | 'answering' | 'skipping' | 'evaluating'>('');
   const [analysisMap, setAnalysisMap] = useState<
-    Record<string, { title: string; contentMd: string; sourceDoc: string | null }>
+    Record<
+      string,
+      {
+        title: string;
+        contentMd: string;
+        sourceDoc: string | null;
+        keyPoints?: string[];
+        linkedBaguTopics?: LinkedBaguEvalItem[];
+      }
+    >
   >({});
 
   const questionsRef = useRef(questions);
@@ -141,9 +153,19 @@ export function MockInterviewPage({
 
   useEffect(() => {
     if (!launchPreset) return;
+    if (launchPreset.postId) {
+      /** 原题练习只能由面经集单篇面经发起：面经已不存在时退回默认出题，避免卡在无法切换的配置态 */
+      const entry = practicePosts.find((item) => item.post.id === launchPreset.postId);
+      if (!entry) {
+        setSourceMode('skill_project');
+        setNotice('该面经的原题已不可用，已切回 Skill 结合项目出题');
+        onSetRunning(false);
+        return;
+      }
+      setSelectedPostId(entry.post.id);
+    }
     setSourceMode(launchPreset.sourceMode);
     if (launchPreset.skillId) setSelectedSkillIds([launchPreset.skillId]);
-    if (launchPreset.collectionId) setSelectedCollectionId(launchPreset.collectionId);
     onSetRunning(false);
   }, [launchPreset?.nonce]);
 
@@ -154,10 +176,12 @@ export function MockInterviewPage({
   }, [session?.id]);
 
   const version = versions.find((v) => v.id === selectedVersionId) ?? versions[versions.length - 1];
-  const activeCollectionEntry =
-    collectionsWithQuestions.find((item) => item.col.id === selectedCollectionId) ??
-    collectionsWithQuestions[0] ??
-    null;
+  const activePostEntry =
+    practicePosts.find((item) => item.post.id === selectedPostId) ?? practicePosts[0] ?? null;
+  /** 面经被删空后不再停留在既选不了面经、又出不了题的原题练习配置态 */
+  useEffect(() => {
+    if (sourceMode === 'original_questions' && !activePostEntry) setSourceMode('skill_project');
+  }, [sourceMode, activePostEntry]);
   const activeSkills = useMemo(
     () => distilledSkills.filter((s) => selectedSkillIds.includes(s.id)),
     [distilledSkills, selectedSkillIds],
@@ -205,7 +229,7 @@ export function MockInterviewPage({
     return result.questions;
   };
 
-  /** 服务端模式：后台按并发度 3 预备剩余题位，避免切题等待 */
+  /** 服务端模式：后台按并发度 2 预备剩余题位，避免切题等待并防挤压作答请求 */
   const prepareRemainingOnServer = async (
     sid: string,
     slots: InterviewQuestionItem[],
@@ -233,7 +257,7 @@ export function MockInterviewPage({
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(3, pending.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(2, pending.length) }, () => worker()));
   };
 
   const handleStart = () => {
@@ -241,7 +265,7 @@ export function MockInterviewPage({
 
     // 使用模式：后端在线且具备面试官 API 凭据 → 走服务端规划 + 逐题 prepare + DB 级考场状态机
     if (backendLive && useInterviewerApi) {
-      if (sourceMode === 'original_questions' && (!activeCollectionEntry || activeCollectionEntry.questions.length === 0)) {
+      if (sourceMode === 'original_questions' && (!activePostEntry || activePostEntry.questions.length === 0)) {
         return;
       }
       setBusyAction('starting');
@@ -251,11 +275,14 @@ export function MockInterviewPage({
         try {
           const serverVersionId = await ensureResumeVersionOnServer(version.id);
           const effectiveRole =
-            sourceMode === 'original_questions' ? activeCollectionEntry?.col.jobRole || jobRole : jobRole;
+            sourceMode === 'original_questions' ? activePostEntry?.col.jobRole || jobRole : jobRole;
           const origList =
             sourceMode === 'original_questions'
-              ? (activeCollectionEntry?.questions ?? []).map((item) => item.question)
+              ? (activePostEntry?.questions ?? []).map((item) => item.question)
               : undefined;
+          const practiceLabel = activePostEntry
+            ? `${activePostEntry.col.name} · ${activePostEntry.post.title}`
+            : undefined;
           const created = await api.interviews.create(
             {
               resumeVersionId: serverVersionId,
@@ -266,7 +293,7 @@ export function MockInterviewPage({
               originalQuestions: origList,
               collectionName:
                 sourceMode === 'original_questions'
-                  ? activeCollectionEntry?.col.name
+                  ? practiceLabel
                   : activeSkills.map((s) => s.name).join('、') || undefined,
               mode,
               analysisMode: targetJd ? 'jd_targeted' : 'general',
@@ -283,10 +310,12 @@ export function MockInterviewPage({
           const serverSession: InterviewSession = {
             ...created.session,
             sourceMode,
-            collectionId: sourceMode === 'original_questions' ? activeCollectionEntry?.col.id ?? null : null,
+            collectionId: sourceMode === 'original_questions' ? activePostEntry?.col.id ?? null : null,
+            postId: sourceMode === 'original_questions' ? activePostEntry?.post.id ?? null : null,
+            postTitle: sourceMode === 'original_questions' ? activePostEntry?.post.title : undefined,
             collectionName:
               sourceMode === 'original_questions'
-                ? activeCollectionEntry?.col.name
+                ? practiceLabel
                 : activeSkills.map((s) => s.name).join('、') || undefined,
             backedByServer: true,
           };
@@ -330,16 +359,16 @@ export function MockInterviewPage({
     const nowLabel = new Date().toLocaleString('zh-CN', { hour12: false });
 
     if (sourceMode === 'original_questions') {
-      if (!activeCollectionEntry || activeCollectionEntry.questions.length === 0) return;
-      const count = Math.min(questionCount, activeCollectionEntry.questions.length);
+      if (!activePostEntry || activePostEntry.questions.length === 0) return;
+      const count = Math.min(questionCount, activePostEntry.questions.length);
       const slots = planOriginalQuestionSlots({
         sessionId,
-        collection: activeCollectionEntry.col,
-        originalQuestions: activeCollectionEntry.questions,
+        collection: activePostEntry.col,
+        originalQuestions: activePostEntry.questions,
         questionCount: count,
         followupLimit,
         baguChunks,
-        jobRole: activeCollectionEntry.col.jobRole || jobRole,
+        jobRole: activePostEntry.col.jobRole || jobRole,
       });
       const nextSession: InterviewSession = {
         id: sessionId,
@@ -347,11 +376,13 @@ export function MockInterviewPage({
         jdId: targetJd?.id ?? null,
         skillIds: [],
         sourceMode: 'original_questions',
-        collectionId: activeCollectionEntry.col.id,
-        collectionName: activeCollectionEntry.col.name,
+        collectionId: activePostEntry.col.id,
+        collectionName: activePostEntry.col.name,
+        postId: activePostEntry.post.id,
+        postTitle: activePostEntry.post.title,
         mode,
         analysisMode: 'general',
-        jobRole: activeCollectionEntry.col.jobRole || jobRole,
+        jobRole: activePostEntry.col.jobRole || jobRole,
         questionCount: slots.length,
         followupLimit,
         status: 'in_progress',
@@ -524,13 +555,23 @@ export function MockInterviewPage({
       void api.interviews
         .viewAnalysis(session.id, currentQ.id, mode)
         .then((res) => {
-          if (res.baguChunk) {
+          const contentMd = res.baguChunk?.contentMd ?? res.analysisPack?.referenceAnswerMd ?? '';
+          const title =
+            res.baguChunk?.title ??
+            (res.analysisPack?.linkedBaguTopics?.[0]?.title
+              ? `关联考点 · ${res.analysisPack.linkedBaguTopics[0].title}`
+              : '项目考察要点');
+          const sourceDoc =
+            res.baguChunk?.sourceDoc ?? res.analysisPack?.linkedBaguTopics?.[0]?.sourceDoc ?? null;
+          if (contentMd || (res.analysisPack?.keyPoints?.length ?? 0) > 0) {
             setAnalysisMap((prev) => ({
               ...prev,
               [currentQ.id]: {
-                title: res.baguChunk!.title,
-                contentMd: res.baguChunk!.contentMd,
-                sourceDoc: res.baguChunk!.sourceDoc,
+                title,
+                contentMd,
+                sourceDoc,
+                keyPoints: res.analysisPack?.keyPoints,
+                linkedBaguTopics: res.analysisPack?.linkedBaguTopics,
               },
             }));
           }
@@ -559,10 +600,11 @@ export function MockInterviewPage({
     if (session.backedByServer && backendLive && useEvaluatorApi) {
       setBusyAction('evaluating');
       onSessionStatus('evaluating');
-      setNotice(`使用模式 · 正在并发逐题批改（0 / ${questionsRef.current.length}）…`);
+      const askedQs = questionsRef.current.filter(isAskedQuestion);
+      setNotice(`使用模式 · 正在并发逐题批改（0 / ${askedQs.length}）…`);
       void (async () => {
         try {
-          const allQs = [...questionsRef.current];
+          const allQs = askedQs;
           let doneCount = 0;
           const runBatch = async (targets: InterviewQuestionItem[]) => {
             let cursor = 0;
@@ -591,32 +633,37 @@ export function MockInterviewPage({
 
           let fin = await api.evaluations.finalize(session.id, newOpId('eval-fin'));
           if (fin.status === 'partial' && fin.missing_question_ids.length > 0) {
-            const missingQs = questionsRef.current.filter((q) => fin.status === 'partial' && fin.missing_question_ids.includes(q.id));
+            const missingQs = questionsRef.current.filter(
+              (q) => fin.status === 'partial' && fin.missing_question_ids.includes(q.id) && isAskedQuestion(q),
+            );
             if (missingQs.length > 0) await runBatch(missingQs);
             fin = await api.evaluations.finalize(session.id, newOpId('eval-fin-retry'));
           }
 
           const fullEval = await api.evaluations.get(session.id);
+          const gradedQuestions = fullEval.questions.filter(isAskedQuestion);
           const finishedSession: InterviewSession = {
             ...session,
             ...fullEval.session,
             sourceMode: session.sourceMode,
             collectionId: session.collectionId,
+            postId: session.postId,
+            postTitle: session.postTitle,
             collectionName: session.collectionName,
             backedByServer: true,
           };
-          questionsRef.current = fullEval.questions;
-          onUpdateQuestions(fullEval.questions);
+          questionsRef.current = gradedQuestions;
+          onUpdateQuestions(gradedQuestions);
           onSessionStatus(finishedSession.status);
           setBusyAction('');
           setNotice(
             fin.status === 'ok'
-              ? `使用模式 · 批改完成并已落库：${fullEval.questions.length} 题，综合 ${fin.overallScore} 分`
+              ? `使用模式 · 批改完成并已落库：${gradedQuestions.length} 题，综合 ${fin.overallScore} 分`
               : `${fin.missing_question_ids.length} 题未完成判分，可在复盘页继续补评`,
           );
           onFinishInterview({
             session: finishedSession,
-            questions: fullEval.questions,
+            questions: gradedQuestions,
             savedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
           });
         } catch (err) {
@@ -628,7 +675,8 @@ export function MockInterviewPage({
     }
 
     onSessionStatus('evaluating');
-    let evaluated = questions.map((q): InterviewQuestionItem => q);
+    /** 未出过的题位不判分也不进复盘，避免空槽位的 0 分拖低综合得分 */
+    let evaluated = questions.filter(isAskedQuestion);
     for (const q of evaluated) {
       if (!q.evalResult) evaluated = evaluateQuestion(evaluated, q.id, baguChunks);
     }
@@ -659,38 +707,27 @@ export function MockInterviewPage({
   };
 
   if (!running || !session || !currentQ) {
-    const maxOriginalCount = activeCollectionEntry ? Math.min(12, activeCollectionEntry.questions.length) : 1;
-    const effectiveQuestionCount =
-      sourceMode === 'original_questions' ? Math.min(questionCount, maxOriginalCount) : questionCount;
-    const canStart =
-      sourceMode === 'original_questions'
-        ? Boolean(activeCollectionEntry && activeCollectionEntry.questions.length > 0)
-        : Boolean(version);
+    /** 原题练习只能从面经集的单篇面经发起，本页不再提供第二处入口 */
+    const practice = sourceMode === 'original_questions' ? activePostEntry : null;
+    const maxOriginalCount = practice ? Math.min(MAX_MAIN_QUESTIONS, practice.questions.length) : 1;
+    const effectiveQuestionCount = practice ? Math.min(questionCount, maxOriginalCount) : questionCount;
+    const canStart = practice ? true : Boolean(version);
 
     return (
       <div className="page-container view-animate">
         <div className="page-inner" style={{ maxWidth: 820 }}>
           <div className="list-head" style={{ marginBottom: 0 }}>
             <span className="list-head-title">靶向模拟面试</span>
-            <div className="segmented" role="tablist" aria-label="出题来源">
-              {(
-                [
-                  ['skill_project', 'Skill 结合项目出题'],
-                  ['original_questions', '面经原题练习'],
-                ] as [InterviewSourceMode, string][]
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={sourceMode === key}
-                  className={`seg-item ${sourceMode === key ? 'is-active' : ''}`}
-                  onClick={() => setSourceMode(key)}
-                >
-                  {label}
+            {practice ? (
+              <div className="toolbar-group">
+                <span className="chip chip-accent">
+                  面经原题 · {practice.col.name} · {practice.post.title}
+                </span>
+                <button type="button" className="btn btn-ghost" onClick={() => setSourceMode('skill_project')}>
+                  退出原题练习
                 </button>
-              ))}
-            </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="exam-setup-grid">
@@ -724,157 +761,85 @@ export function MockInterviewPage({
           </div>
 
           <div className="surface-panel">
-            {sourceMode === 'skill_project' ? (
-              <div className="exam-setup-grid">
-                <div className="field-group">
-                  <label className="field-label" htmlFor="setup-resume-ver">
-                    参面简历版本
-                  </label>
-                  <select
-                    id="setup-resume-ver"
-                    className="select"
-                    value={selectedVersionId}
-                    onChange={(e) => setSelectedVersionId(e.target.value)}
-                  >
-                    {versions.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        v{v.versionNo} {v.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+            <div className="exam-setup-grid">
+              {!practice ? (
+                <>
+                  <div className="field-group">
+                    <span className="field-label" id="setup-resume-ver-label">
+                      参面简历版本
+                    </span>
+                    <GlassSelect
+                      ariaLabelledBy="setup-resume-ver-label"
+                      value={selectedVersionId}
+                      onChange={setSelectedVersionId}
+                      options={versions.map((v) => ({
+                        value: v.id,
+                        label: `v${v.versionNo} ${v.label}`,
+                      }))}
+                    />
+                  </div>
 
-                <div className="field-group">
-                  <span className="field-label">选用已提炼 Skill（可多选，决定风格与权重）</span>
-                  {distilledSkills.length === 0 ? (
-                    <div className="toolbar-group">
-                      <span className="meta-mono">尚未从面经集提炼 Skill（可直接按通用深度出题）</span>
-                      {onOpenKnowledge ? (
-                        <button type="button" className="btn btn-ghost" style={{ height: 28 }} onClick={onOpenKnowledge}>
-                          去面经集提炼
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <div className="tag-row">
-                      {distilledSkills.map((s) => {
-                        const on = selectedSkillIds.includes(s.id);
-                        return (
-                          <button
-                            key={s.id}
-                            type="button"
-                            className={`chip ${on ? 'chip-accent' : ''}`}
-                            aria-pressed={on}
-                            onClick={() =>
-                              setSelectedSkillIds((prev) =>
-                                on ? prev.filter((x) => x !== s.id) : [...prev, s.id],
-                              )
-                            }
-                          >
-                            {s.name} · 项目 {s.projectWeight}%
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                  <div className="field-group">
+                    <span className="field-label" id="setup-skill-label">
+                      出题策略 Skill
+                    </span>
+                    <GlassSelect
+                      ariaLabelledBy="setup-skill-label"
+                      value={
+                        selectedSkillIds.length > 0 && distilledSkills.some((s) => s.id === selectedSkillIds[0])
+                          ? selectedSkillIds[0]
+                          : ''
+                      }
+                      onChange={(val) => setSelectedSkillIds(val ? [val] : [])}
+                      options={[
+                        { value: '', label: '通用' },
+                        ...distilledSkills.map((s) => ({ value: s.id, label: s.name })),
+                      ]}
+                      footerAction={
+                        distilledSkills.length === 0 && onOpenKnowledge
+                          ? { label: '去面经集提炼 →', onClick: onOpenKnowledge }
+                          : undefined
+                      }
+                    />
+                  </div>
+                </>
+              ) : null}
 
-                <div className="field-group">
-                  <label className="field-label" htmlFor="setup-qcount">
-                    单场主问题数：{questionCount} 题
-                  </label>
-                  <input
-                    id="setup-qcount"
-                    type="range"
-                    min={2}
-                    max={8}
-                    value={questionCount}
-                    onChange={(e) => setQuestionCount(Number(e.target.value))}
-                  />
-                </div>
-
-                <div className="field-group">
-                  <label className="field-label" htmlFor="setup-fu">
-                    单题追问上限：{followupLimit} 轮
-                  </label>
-                  <input
-                    id="setup-fu"
-                    type="range"
-                    min={0}
-                    max={DEFAULT_FOLLOWUP_LIMIT}
-                    value={followupLimit}
-                    onChange={(e) => setFollowupLimit(Number(e.target.value))}
-                  />
-                </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="setup-qcount">
+                  {practice ? '练习题数' : '单场主问题数'}：{effectiveQuestionCount} 题
+                </label>
+                <input
+                  id="setup-qcount"
+                  type="range"
+                  min={practice ? 1 : 2}
+                  max={practice ? Math.max(1, maxOriginalCount) : MAX_MAIN_QUESTIONS}
+                  value={effectiveQuestionCount}
+                  onChange={(e) => setQuestionCount(Number(e.target.value))}
+                />
               </div>
-            ) : (
-              <div className="exam-setup-grid">
-                <div className="field-group is-span">
-                  <label className="field-label" htmlFor="setup-collection">
-                    选择面经集
-                  </label>
-                  {collectionsWithQuestions.length === 0 ? (
-                    <div className="toolbar-group">
-                      <span className="meta-mono">暂无可练习的面经原题，请先在「面经集」导入面经</span>
-                      {onOpenKnowledge ? (
-                        <button type="button" className="btn btn-primary" style={{ height: 30 }} onClick={onOpenKnowledge}>
-                          前往面经集
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <select
-                      id="setup-collection"
-                      className="select"
-                      value={activeCollectionEntry?.col.id ?? ''}
-                      onChange={(e) => setSelectedCollectionId(e.target.value)}
-                    >
-                      {collectionsWithQuestions.map(({ col, questions: qs }) => (
-                        <option key={col.id} value={col.id}>
-                          {col.name}（{col.jobRole} · 共 {qs.length} 道原题）
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
 
-                <div className="field-group">
-                  <label className="field-label" htmlFor="setup-orig-count">
-                    练习题数：{effectiveQuestionCount} 题
-                  </label>
-                  <input
-                    id="setup-orig-count"
-                    type="range"
-                    min={1}
-                    max={Math.max(1, maxOriginalCount)}
-                    value={effectiveQuestionCount}
-                    disabled={!activeCollectionEntry}
-                    onChange={(e) => setQuestionCount(Number(e.target.value))}
-                  />
-                </div>
-
-                <div className="field-group">
-                  <label className="field-label" htmlFor="setup-fu-orig">
-                    单题追问上限：{followupLimit} 轮
-                  </label>
-                  <input
-                    id="setup-fu-orig"
-                    type="range"
-                    min={0}
-                    max={DEFAULT_FOLLOWUP_LIMIT}
-                    value={followupLimit}
-                    onChange={(e) => setFollowupLimit(Number(e.target.value))}
-                  />
-                </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="setup-fu">
+                  单题追问上限：{followupLimit} 轮
+                </label>
+                <input
+                  id="setup-fu"
+                  type="range"
+                  min={0}
+                  max={DEFAULT_FOLLOWUP_LIMIT}
+                  value={followupLimit}
+                  onChange={(e) => setFollowupLimit(Number(e.target.value))}
+                />
               </div>
-            )}
+            </div>
 
             <div className="field-group">
               <div className="kv-line">
                 <span className="kv-key">目标岗位</span>
-                <span>{sourceMode === 'original_questions' ? activeCollectionEntry?.col.jobRole ?? jobRole : jobRole}</span>
+                <span>{practice ? practice.col.jobRole || jobRole : jobRole}</span>
               </div>
-              {sourceMode === 'skill_project' ? (
+              {!practice ? (
                 <div className="kv-line">
                   <span className="kv-key">目标 JD</span>
                   <span>{targetJd ? targetJd.title : '未绑定（通用模式）'}</span>
@@ -924,7 +889,7 @@ export function MockInterviewPage({
                 <span>
                   {busyAction === 'starting'
                     ? '准备题目中…'
-                    : `开始${sourceMode === 'original_questions' ? '原题练习' : mode === 'strict' ? '实战面试' : '练习面试'}`}
+                    : `开始${practice ? '原题练习' : mode === 'strict' ? '实战面试' : '练习面试'}`}
                 </span>
               </button>
             </div>
@@ -1011,7 +976,16 @@ export function MockInterviewPage({
                 </span>
                 {boundBagu?.sourceDoc ? <span className="meta-mono">{boundBagu.sourceDoc}</span> : null}
               </div>
-              {boundBagu ? (
+              {fetchedAnalysis?.keyPoints && fetchedAnalysis.keyPoints.length > 0 ? (
+                <div className="tag-row">
+                  {fetchedAnalysis.keyPoints.map((kp) => (
+                    <span key={kp} className="chip">
+                      {kp}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              {boundBagu && boundBagu.contentMd ? (
                 <div className="md-compact">
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{boundBagu.contentMd}</ReactMarkdown>
                 </div>

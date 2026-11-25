@@ -1,4 +1,4 @@
-import { getOrCreateClientId } from '../stores/workspace';
+import { getActiveDataClientId, getOrCreateClientId } from '../stores/workspace';
 import {
   BaguChunk,
   DiffSuggestion,
@@ -6,16 +6,23 @@ import {
   InterviewQuestionItem,
   InterviewSession,
   InterviewSkill,
+  LinkedBaguEvalItem,
   ModelConfigMap,
   ModelStageKey,
   PracticeFlag,
   QuestionEvalResult,
+  QuestionStyle,
   ResumeModules,
   TargetJd,
   UserPersona,
 } from '../types';
 
-const API_BASE = '/api/v1';
+const LOCAL_HOSTS = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/;
+const DEFAULT_API_BASE =
+  typeof window !== 'undefined' && !LOCAL_HOSTS.test(window.location.hostname)
+    ? '/functions/v1/app/api/v1'
+    : '/api/v1';
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.trim() || DEFAULT_API_BASE;
 const MAX_IDEMPOTENT_RETRIES = 2;
 
 export type ApiErrorCode =
@@ -57,14 +64,25 @@ export function newOpId(prefix = 'op'): string {
   return `${prefix}:${rand}`;
 }
 
-/** 仅编码当前阶段（+ default 兜底槽位），避免把全部 7 个阶段的 API Key 打包发往无关接口 */
-function encodeLlmConfig(config: ModelConfigMap | null, stage?: ModelStageKey): string | null {
+/** 仅编码当前阶段（+ default 兜底与必要辅助槽位，如双路 RAG 的 embedding），避免把无关阶段 API Key 打包外发 */
+function encodeLlmConfig(
+  config: ModelConfigMap | null,
+  stage?: ModelStageKey,
+  extraStages?: ModelStageKey[],
+): string | null {
   if (!config) return null;
-  const subset: Partial<ModelConfigMap> = stage
-    ? stage === 'default'
-      ? { default: config.default }
-      : { default: config.default, [stage]: config[stage] }
-    : config;
+  let subset: Partial<ModelConfigMap>;
+  if (stage) {
+    subset = { default: config.default };
+    if (stage !== 'default') subset[stage] = config[stage];
+    if (extraStages) {
+      for (const extra of extraStages) {
+        if (extra && extra !== 'default') subset[extra] = config[extra];
+      }
+    }
+  } else {
+    subset = config;
+  }
   try {
     const bytes = new TextEncoder().encode(JSON.stringify(subset));
     let binary = '';
@@ -111,17 +129,28 @@ export function isBackendLive(): Promise<boolean> {
   return probeBackend();
 }
 
-/** 判断指定阶段在前端是否已配置可用于真实 API 调用的凭据 */
+/** 判断是否为本机直读权重协议或本机/局域网 HTTP 模型地址（免 API Key） */
+export function isLocalBaseUrl(url: string | undefined | null): boolean {
+  const raw = (url ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  if (raw.startsWith('local://')) return true;
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|192\.168\.|10\.)/.test(raw);
+}
+
+/** 判断指定阶段在前端是否已配置可用于真实调用的凭据（本地模型免 API Key） */
 export function hasStageApiConfigured(config: ModelConfigMap, stage: ModelStageKey = 'default'): boolean {
   const slot = stage !== 'default' && config[stage]?.enabledOverride ? config[stage] : config.default;
   const baseUrl = (slot?.baseUrl || config.default?.baseUrl || '').trim();
   const model = (slot?.model || config.default?.model || '').trim();
   const apiKey = (slot?.apiKey || config.default?.apiKey || '').trim();
-  return Boolean(baseUrl && model && apiKey);
+  if (!baseUrl || !model) return false;
+  if (isLocalBaseUrl(baseUrl)) return true;
+  return Boolean(apiKey);
 }
 
 function clientHeaders(): Record<string, string> {
-  return { 'X-Client-ID': getOrCreateClientId() };
+  // 示例模式走独立分区，避免误读写用户本机真实数据
+  return { 'X-Client-ID': getActiveDataClientId() };
 }
 
 interface RequestOptions {
@@ -130,6 +159,7 @@ interface RequestOptions {
   opId?: string;
   modelConfig?: ModelConfigMap | null;
   stage?: ModelStageKey;
+  extraStages?: ModelStageKey[];
   interviewMode?: 'strict' | 'practice';
   signal?: AbortSignal;
 }
@@ -177,7 +207,7 @@ function attachOpIdToBody(body: unknown, opId?: string): unknown {
 
 export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { ...clientHeaders() };
-  const llmConfig = encodeLlmConfig(options.modelConfig ?? null, options.stage);
+  const llmConfig = encodeLlmConfig(options.modelConfig ?? null, options.stage, options.extraStages);
   if (llmConfig) headers['X-LLM-Config'] = llmConfig;
   if (options.opId) headers['X-Op-ID'] = options.opId;
   if (options.interviewMode) headers['X-Interview-Mode'] = options.interviewMode;
@@ -212,7 +242,9 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
     }
 
     lastError = await parseError(res);
-    if (lastError.retryable && attempt < maxAttempts) {
+    const shouldRetry =
+      lastError.retryable && lastError.status !== 504 && lastError.code !== 'LLM_TIMEOUT';
+    if (shouldRetry && attempt < maxAttempts) {
       await sleep(400 * attempt);
       continue;
     }
@@ -230,6 +262,7 @@ export interface ListEnvelope<T> {
 export interface VisionOcrPayload {
   storage_keys: string[];
   file_name: string;
+  target_kind?: 'resume' | 'general';
 }
 
 export const api = {
@@ -270,6 +303,8 @@ export const api = {
       model: string;
       kind?: 'chat' | 'vision' | 'asr' | 'tts' | 'embedding';
       tokenParam?: 'max_completion_tokens' | 'max_tokens';
+      embedDim?: string;
+      embedNorm?: boolean;
     }) =>
       requestJson<{
         ok: boolean;
@@ -277,9 +312,27 @@ export const api = {
         endpoint: string;
         model: string;
         kind: string;
+        dim?: number;
+        dimFallback?: boolean;
+        device?: string;
       }>('/models/test', {
         method: 'POST',
         body: payload,
+      }),
+    pickFolder: (payload?: {
+      folderName: string;
+      files?: Array<{ relativePath: string; size: number }>;
+    }) =>
+      requestJson<{
+        cancelled: boolean;
+        path: string;
+        name: string;
+        hasModelFiles: boolean;
+        detectedFiles: string[];
+        resolvedOnDisk?: boolean;
+      }>('/models/pick-folder', {
+        method: 'POST',
+        body: payload ?? {},
       }),
   },
   persona: {
@@ -319,6 +372,117 @@ export const api = {
         '/knowledge/search',
         { method: 'POST', body: payload, modelConfig, stage: 'embedding' },
       ),
+    embeddingStatus: (modelConfig?: ModelConfigMap) =>
+      requestJson<{
+        bagu: { total: number; ready: number; pending: number };
+        exemplars: { total: number; ready: number; pending: number };
+        total: number;
+        ready: number;
+        pending: number;
+        dims: number[];
+        embeddingReadyForSync: boolean;
+        configuredModel: string;
+        configuredBaseUrl: string;
+      }>('/knowledge/embeddings/status', { modelConfig, stage: 'embedding' }),
+    syncEmbeddings: (
+      payload: {
+        force?: boolean;
+        scope?: 'all' | 'bagu' | 'exemplars';
+        limit?: number;
+        afterBaguId?: string;
+        afterExemplarId?: string;
+      },
+      modelConfig: ModelConfigMap,
+    ) =>
+      requestJson<{
+        ok: boolean;
+        force: boolean;
+        scope: string;
+        processedBagu: number;
+        processedExemplars: number;
+        processedTotal: number;
+        hasMore?: boolean;
+        nextCursor?: { baguId?: string; exemplarId?: string };
+        dim: number;
+        engine: string;
+        model: string;
+        stats: {
+          bagu: { total: number; ready: number; pending: number };
+          exemplars: { total: number; ready: number; pending: number };
+          total: number;
+          ready: number;
+          pending: number;
+          dims: number[];
+        };
+      }>('/knowledge/embeddings/sync', {
+        method: 'POST',
+        body: payload,
+        modelConfig,
+        stage: 'embedding',
+      }),
+    syncEmbeddingsBatched: async (
+      payload: { force?: boolean; scope?: 'all' | 'bagu' | 'exemplars'; batchLimit?: number },
+      modelConfig: ModelConfigMap,
+      onProgress?: (progress: {
+        processedBagu: number;
+        processedExemplars: number;
+        processedTotal: number;
+        dim: number;
+        model: string;
+        stats: {
+          bagu: { total: number; ready: number; pending: number };
+          exemplars: { total: number; ready: number; pending: number };
+          total: number;
+          ready: number;
+          pending: number;
+          dims: number[];
+        };
+      }) => void,
+    ) => {
+      const limit = payload.batchLimit ?? 24;
+      let afterBaguId: string | undefined;
+      let afterExemplarId: string | undefined;
+      let processedBagu = 0;
+      let processedExemplars = 0;
+      let lastRes: Awaited<ReturnType<typeof api.knowledge.syncEmbeddings>> | null = null;
+
+      for (let round = 0; round < 200; round += 1) {
+        const res = await api.knowledge.syncEmbeddings(
+          {
+            force: payload.force,
+            scope: payload.scope,
+            limit,
+            afterBaguId,
+            afterExemplarId,
+          },
+          modelConfig,
+        );
+        lastRes = res;
+        processedBagu += res.processedBagu;
+        processedExemplars += res.processedExemplars;
+        onProgress?.({
+          processedBagu,
+          processedExemplars,
+          processedTotal: processedBagu + processedExemplars,
+          dim: res.dim,
+          model: res.model,
+          stats: res.stats,
+        });
+        if (!res.hasMore || res.processedTotal === 0) break;
+        afterBaguId = res.nextCursor?.baguId;
+        afterExemplarId = res.nextCursor?.exemplarId;
+      }
+
+      if (!lastRes) {
+        throw new Error('未收到向量化响应');
+      }
+      return {
+        ...lastRes,
+        processedBagu,
+        processedExemplars,
+        processedTotal: processedBagu + processedExemplars,
+      };
+    },
     listExemplars: (jobRole?: string) => {
       const suffix = jobRole && jobRole !== '全部' ? `?job_role=${encodeURIComponent(jobRole)}` : '';
       return requestJson<ListEnvelope<ExemplarChunk>>(`/knowledge/exemplars${suffix}`);
@@ -359,6 +523,7 @@ export const api = {
           styleTone: string;
           followupRules: string[];
           hotTopics: string[];
+          questionExamples?: string[];
         };
         engine: 'stub' | 'openai_compatible';
         model: string;
@@ -443,7 +608,7 @@ export const api = {
       requestJson<{ deleted: boolean; id: string }>(`/resumes/${encodeURIComponent(resumeId)}`, {
         method: 'DELETE',
       }),
-    extract: (markdown: string, modelConfig: ModelConfigMap) =>
+    extract: (markdown: string, modelConfig: ModelConfigMap, signal?: AbortSignal) =>
       requestJson<{
         modules: ResumeModules;
         contentMd: string;
@@ -456,6 +621,7 @@ export const api = {
         body: { markdown },
         modelConfig,
         stage: 'resume_analysis',
+        signal,
       }),
     createVersion: (
       resumeId: string,
@@ -512,6 +678,39 @@ export const api = {
         method: 'PATCH',
         body: payload,
       }),
+    deleteVersion: (resumeId: string, versionId: string) =>
+      requestJson<{
+        deleted: boolean;
+        resumeId: string;
+        versionId: string;
+        nextCurrentVersionId: string | null;
+      }>(`/resumes/${encodeURIComponent(resumeId)}/versions/${encodeURIComponent(versionId)}`, {
+        method: 'DELETE',
+      }),
+    recallExemplars: (
+      resumeId: string,
+      payload: {
+        versionId: string;
+        items: Array<{ moduleKey: string; itemId: string }>;
+        jdId?: string | null;
+        targetJdText?: string;
+      },
+      modelConfig: ModelConfigMap,
+      signal?: AbortSignal,
+    ) =>
+      requestJson<{
+        matches: Record<string, { exemplarIds: string[]; engine: 'bm25+vector' | 'bm25' | 'none' }>;
+        totalHits: number;
+        engine: 'bm25+vector' | 'bm25' | 'none';
+        pendingVectors: number;
+        durationMs: number;
+      }>(`/resumes/${encodeURIComponent(resumeId)}/analyze/recall`, {
+        method: 'POST',
+        body: payload,
+        modelConfig,
+        stage: 'embedding',
+        signal,
+      }),
     analyzeGlobal: (
       resumeId: string,
       payload: {
@@ -522,6 +721,7 @@ export const api = {
       },
       opId: string,
       modelConfig: ModelConfigMap,
+      signal?: AbortSignal,
     ) =>
       requestJson<{
         versionId: string;
@@ -541,6 +741,7 @@ export const api = {
         opId,
         modelConfig,
         stage: 'resume_analysis',
+        signal,
       }),
     analyzeItem: (
       resumeId: string,
@@ -552,9 +753,12 @@ export const api = {
         jdId?: string | null;
         targetJdText?: string;
         useExemplarRag: boolean;
+        exemplarIds?: string[];
+        exemplarSearchEngine?: 'bm25+vector' | 'bm25' | 'none';
       },
       opId: string,
       modelConfig: ModelConfigMap,
+      signal?: AbortSignal,
     ) =>
       requestJson<{
         moduleKey: string;
@@ -563,6 +767,7 @@ export const api = {
         itemTitle: string;
         engine: 'stub' | 'openai_compatible';
         model: string;
+        suggestions?: DiffSuggestion[];
         suggestion: DiffSuggestion | null;
       }>(`/resumes/${encodeURIComponent(resumeId)}/analyze/section`, {
         method: 'POST',
@@ -570,6 +775,8 @@ export const api = {
         opId,
         modelConfig,
         stage: 'resume_analysis',
+        extraStages: ['embedding'],
+        signal,
       }),
   },
   interviews: {
@@ -610,6 +817,7 @@ export const api = {
       requestJson<{
         question: InterviewQuestionItem;
         engine?: string;
+        baguSearchEngine?: string;
         op_id?: string;
         replayed?: boolean;
       }>(`/interviews/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}/prepare`, {
@@ -618,6 +826,7 @@ export const api = {
         opId,
         modelConfig,
         stage: 'interviewer',
+        extraStages: ['embedding'],
         interviewMode: mode,
       }),
     answer: (
@@ -666,6 +875,12 @@ export const api = {
           category: string;
           contentMd: string;
           sourceDoc: string | null;
+        } | null;
+        analysisPack?: {
+          questionStyle: QuestionStyle;
+          keyPoints: string[];
+          referenceAnswerMd: string;
+          linkedBaguTopics: LinkedBaguEvalItem[];
         } | null;
       }>(`/interviews/${encodeURIComponent(sid)}/questions/${encodeURIComponent(qid)}/analysis`, {
         interviewMode: mode,
@@ -744,7 +959,7 @@ export const api = {
   },
   parse: {
     visionOcr: (payload: VisionOcrPayload, opId: string, modelConfig: ModelConfigMap) =>
-      requestJson<{ markdown: string }>('/parse/vision-ocr', {
+      requestJson<{ markdown: string; structured?: boolean }>('/parse/vision-ocr', {
         method: 'POST',
         body: payload,
         opId,
@@ -754,14 +969,38 @@ export const api = {
   },
 };
 
+export interface CopilotActionEvent {
+  type: 'refresh_mistakes' | 'refresh_persona' | 'refresh_exemplars' | 'propose_resume_diff';
+  detail?: Record<string, unknown>;
+}
+
+export interface CopilotToolStartEvent {
+  id: string;
+  name: string;
+  label: string;
+}
+
+export interface CopilotToolEndEvent {
+  id: string;
+  name: string;
+  label: string;
+  durationMs: number;
+  ok: boolean;
+  result: string;
+}
+
 export interface CopilotStreamHandlers {
   onDelta: (text: string) => void;
+  onTool?: (tool: { id?: string; name: string; label: string }) => void;
+  onToolStart?: (tool: CopilotToolStartEvent) => void;
+  onToolEnd?: (tool: CopilotToolEndEvent) => void;
+  onAction?: (action: CopilotActionEvent) => void;
   onDone: (fullText: string) => void;
   onLocked: (message: string) => void;
   onError: (err: ApiError) => void;
 }
 
-/** 常驻助手走 SSE；实战模式锁态由服务端裁决，前端只呈现 */
+/** 常驻助手走 SSE；携带 copilot + embedding 槽位以支持八股双路 RAG 与资产工具调用，实战锁态由服务端裁决 */
 export async function streamCopilot(
   payload: unknown,
   modelConfig: ModelConfigMap,
@@ -774,7 +1013,7 @@ export async function streamCopilot(
     Accept: 'text/event-stream',
   };
   if (options?.interviewMode) headers['X-Interview-Mode'] = options.interviewMode;
-  const llmConfig = encodeLlmConfig(modelConfig, 'copilot');
+  const llmConfig = encodeLlmConfig(modelConfig, 'copilot', ['embedding']);
   if (llmConfig) headers['X-LLM-Config'] = llmConfig;
 
   let res: Response;
@@ -820,10 +1059,30 @@ export async function streamCopilot(
         return;
       }
       try {
-        const evt = JSON.parse(raw) as { delta?: string; locked?: boolean; message?: string };
+        const evt = JSON.parse(raw) as {
+          delta?: string;
+          locked?: boolean;
+          message?: string;
+          tool?: { id?: string; name: string; label: string };
+          tool_start?: CopilotToolStartEvent;
+          tool_end?: CopilotToolEndEvent;
+          action?: CopilotActionEvent;
+        };
         if (evt.locked) {
           handlers.onLocked(evt.message ?? '专业知识答疑已锁定');
           return;
+        }
+        if (evt.tool_start?.id) {
+          handlers.onToolStart?.(evt.tool_start);
+        }
+        if (evt.tool?.label) {
+          handlers.onTool?.(evt.tool);
+        }
+        if (evt.tool_end?.id) {
+          handlers.onToolEnd?.(evt.tool_end);
+        }
+        if (evt.action?.type) {
+          handlers.onAction?.(evt.action);
         }
         if (evt.delta) {
           full += evt.delta;

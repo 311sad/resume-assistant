@@ -7,8 +7,14 @@
 
 import { ApiError, readBodyObject, readOpId } from '../_shared/http.ts';
 import { deterministicOpId, runIdempotent } from '../_shared/ops.ts';
-import { buildEvaluatorPrompt, extractJsonObject } from '../_shared/prompts.ts';
+import { buildEvaluatorPrompt, buildPackEvaluatorPrompt, extractJsonObject } from '../_shared/prompts.ts';
 import type { HandlerCtx } from '../context.ts';
+import { readQuestionPack, sanitizeSourceTrace } from './interviews.ts';
+
+function normalizeScore(raw: unknown, fallback: number): number {
+  const num = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+  return num > 10 ? Math.round((num / 10) * 2) / 2 : Math.max(0, Math.min(10, num));
+}
 
 export async function evaluateInterviewQuestion(ctx: HandlerCtx): Promise<unknown> {
   const { sid, qid } = ctx.req.params;
@@ -27,13 +33,137 @@ export async function evaluateInterviewQuestion(ctx: HandlerCtx): Promise<unknow
       if (found.session.status === 'in_progress' || found.session.status === 'completed') {
         await ctx.services.interviews.updateSession(ctx.clientId, sid, { status: 'evaluating' });
       }
-      const chunk = q.bound_bagu_chunk_id
-        ? await ctx.services.knowledge.getBagu(ctx.clientId, q.bound_bagu_chunk_id)
-        : null;
-      const answer = q.qa_thread_json
+      let candIdx = 0;
+      const qaTranscript = q.qa_thread_json
+        .map((t) => {
+          if (t.role === 'interviewer') {
+            return t.isFollowup
+              ? `[面试官·追问#${String(t.followupRound ?? 1)}] ${String(t.content ?? '')}`
+              : `[面试官·主问] ${String(t.content ?? '')}`;
+          }
+          candIdx += 1;
+          return `[候选人·第${candIdx}轮作答] ${String(t.content ?? '')}`;
+        })
+        .join('\n\n');
+      const candidateText = q.qa_thread_json
         .filter((t) => t.role === 'candidate')
         .map((t) => String(t.content ?? ''))
         .join('\n\n');
+
+      const pack = readQuestionPack(q.source_trace_json);
+      if (pack) {
+        const packQuote =
+          pack.linkedBaguTopics.length > 0
+            ? pack.linkedBaguTopics
+                .map((t) => `【${t.category}】${t.title}${t.sourceDoc ? `｜${t.sourceDoc}` : ''}`)
+                .join('；')
+            : '按简历项目工程链路与岗位标准评判';
+
+        // 跳过或空作答且已有判定包：零模型调用直接判 0 分并输出完整参考答案与考点清单
+        if (q.is_skipped || !candidateText.trim()) {
+          const evalResult = {
+            score: 0,
+            maxScore: 10,
+            hitPoints: [] as string[],
+            missedPoints: pack.keyPoints.length > 0 ? pack.keyPoints : ['本题未作答或已跳过'],
+            standardAnswerMd: pack.referenceAnswerMd || '按核心工程原理与实践要点组织作答。',
+            baguSourceQuote: packQuote,
+            questionStyle: pack.questionStyle,
+            linkedBaguTopics: pack.linkedBaguTopics.map((t) => ({
+              ...t,
+              mastered: false,
+              note: '未作答或已跳过',
+            })),
+            recommendMistake: true,
+          };
+          await ctx.services.interviews.updateQuestion(ctx.clientId, sid, qid, {
+            eval_result_json: evalResult,
+            last_op_id: opId,
+          });
+          return { questionId: qid, evalResult, engine: 'pack_fast_skip', op_id: opId };
+        }
+
+        const persona = await ctx.services.personas.get(ctx.clientId);
+        const needReferenceAnswer = !pack.referenceAnswerMd.trim();
+        const llmRes = await ctx.llm.chat({
+          stage: 'evaluator',
+          jsonMode: true,
+          messages: buildPackEvaluatorPrompt({
+            stem: q.main_question_text ?? '',
+            qaTranscript: qaTranscript || candidateText,
+            pack,
+            followedRounds: q.followup_count,
+            practiceFlags: q.practice_flags_json,
+            jobRole: found.session.job_role,
+            stage: persona?.stage,
+            needReferenceAnswer,
+          }),
+          meta: { kind: 'evaluate', isSkipped: q.is_skipped, answer: candidateText, pack },
+        });
+
+        const parsed = (extractJsonObject(llmRes.text) ?? {}) as Record<string, unknown>;
+        const score = normalizeScore(parsed.score, 6.5);
+        const masteryByChunk = new Map<string, { mastered: boolean; note?: string }>();
+        if (Array.isArray(parsed.topicMastery)) {
+          for (const item of parsed.topicMastery) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as Record<string, unknown>;
+            const cid = String(rec.chunkId ?? '').trim();
+            if (!cid) continue;
+            masteryByChunk.set(cid, {
+              mastered: typeof rec.mastered === 'boolean' ? rec.mastered : score >= 6,
+              ...(typeof rec.note === 'string' && rec.note.trim() ? { note: rec.note.trim() } : {}),
+            });
+          }
+        }
+
+        const evalResult = {
+          score,
+          maxScore: 10,
+          hitPoints: Array.isArray(parsed.hitPoints) ? parsed.hitPoints : [],
+          missedPoints: Array.isArray(parsed.missedPoints) ? parsed.missedPoints : [],
+          standardAnswerMd:
+            pack.referenceAnswerMd.trim() ||
+            (typeof parsed.standardAnswerMd === 'string' && parsed.standardAnswerMd.trim()
+              ? parsed.standardAnswerMd.trim()
+              : '按核心工程原理与实践要点组织作答。'),
+          baguSourceQuote: packQuote,
+          questionStyle: pack.questionStyle,
+          linkedBaguTopics: pack.linkedBaguTopics.map((t) => {
+            const m = masteryByChunk.get(t.chunkId);
+            return {
+              ...t,
+              mastered: m ? m.mastered : score >= 6,
+              ...(m?.note ? { note: m.note } : {}),
+            };
+          }),
+          recommendMistake:
+            typeof parsed.recommendMistake === 'boolean' ? parsed.recommendMistake : score < 6,
+        };
+
+        await ctx.services.interviews.updateQuestion(ctx.clientId, sid, qid, {
+          eval_result_json: evalResult,
+          last_op_id: opId,
+        });
+        return { questionId: qid, evalResult, engine: llmRes.engine, op_id: opId };
+      }
+
+      // 兜底路径：兼容无 _pack 的历史会话
+      const extraIds = Array.isArray(q.source_trace_json?.boundBaguChunkIds)
+        ? (q.source_trace_json?.boundBaguChunkIds as unknown[])
+            .map((x) => String(x))
+            .filter((id) => id && id !== q.bound_bagu_chunk_id)
+            .slice(0, 2)
+        : [];
+      const [chunk, ...extraRaw] = await Promise.all([
+        q.bound_bagu_chunk_id
+          ? ctx.services.knowledge.getBagu(ctx.clientId, q.bound_bagu_chunk_id)
+          : Promise.resolve(null),
+        ...extraIds.map((id) => ctx.services.knowledge.getBagu(ctx.clientId, id)),
+      ]);
+      const extraReferenceChunks = extraRaw
+        .filter((c): c is NonNullable<typeof c> => Boolean(c))
+        .map((c) => ({ title: c.title, category: c.category, contentMd: c.content_md }));
 
       const persona = await ctx.services.personas.get(ctx.clientId);
       const llmRes = await ctx.llm.chat({
@@ -41,26 +171,26 @@ export async function evaluateInterviewQuestion(ctx: HandlerCtx): Promise<unknow
         jsonMode: true,
         messages: buildEvaluatorPrompt({
           stem: q.main_question_text ?? '',
-          answer,
+          answer: qaTranscript || candidateText,
           referenceChunk: {
             title: chunk?.title ?? q.main_question_text ?? '',
             category: chunk?.category ?? '综合',
             contentMd: chunk?.content_md ?? '',
           },
+          extraReferenceChunks,
           followedRounds: q.followup_count,
           practiceFlags: q.practice_flags_json,
           jobRole: found.session.job_role,
           stage: persona?.stage,
         }),
-        meta: { kind: 'evaluate', isSkipped: q.is_skipped, answer, chunk },
+        meta: { kind: 'evaluate', isSkipped: q.is_skipped, answer: candidateText, chunk },
       });
 
       const parsed = (extractJsonObject(llmRes.text) ?? {}) as Record<string, unknown>;
-      const rawScore = typeof parsed.score === 'number' ? parsed.score : q.is_skipped || !answer.trim() ? 0 : 6.5;
-      const normalizedScore = rawScore > 10 ? Math.round((rawScore / 10) * 2) / 2 : Math.max(0, Math.min(10, rawScore));
+      const normalizedScore = q.is_skipped ? 0 : normalizeScore(parsed.score, !candidateText.trim() ? 0 : 6.5);
 
       const evalResult = {
-        score: q.is_skipped ? 0 : normalizedScore,
+        score: normalizedScore,
         maxScore: 10,
         hitPoints: Array.isArray(parsed.hitPoints) ? parsed.hitPoints : [],
         missedPoints: Array.isArray(parsed.missedPoints) ? parsed.missedPoints : [],
@@ -96,7 +226,12 @@ export async function finalizeEvaluation(ctx: HandlerCtx): Promise<unknown> {
   const found = await ctx.services.interviews.getSession(ctx.clientId, sid);
   if (!found) throw new ApiError('NOT_FOUND', `面试会话 ${sid} 不存在`);
 
-  const missingQuestionIds = found.questions.filter((q) => !q.eval_result_json).map((q) => q.id);
+  /** 未出过的计划槽位不判分、不计入总分，否则空题位的 0 分会拖低综合得分 */
+  const asked = found.questions.filter(
+    (q) => q.prepared && String(q.main_question_text ?? '').trim().length > 0,
+  );
+
+  const missingQuestionIds = asked.filter((q) => !q.eval_result_json).map((q) => q.id);
   if (missingQuestionIds.length > 0) {
     return {
       status: 'partial',
@@ -105,13 +240,13 @@ export async function finalizeEvaluation(ctx: HandlerCtx): Promise<unknown> {
     };
   }
 
-  const totalScore = found.questions.reduce(
+  const totalScore = asked.reduce(
     (sum, q) => sum + (q.is_skipped ? 0 : Number(q.eval_result_json?.score ?? 0)),
     0,
   );
-  const maxTotal = found.questions.reduce((sum, q) => sum + Number(q.eval_result_json?.maxScore ?? 10), 0);
+  const maxTotal = asked.reduce((sum, q) => sum + Number(q.eval_result_json?.maxScore ?? 10), 0);
   const normalized = maxTotal > 0 ? Math.round((totalScore / maxTotal) * 100) : 0;
-  const recommendedMistakeIds = found.questions
+  const recommendedMistakeIds = asked
     .filter((q) => Boolean(q.eval_result_json?.recommendMistake) || q.is_skipped)
     .map((q) => q.id);
 
@@ -163,7 +298,7 @@ export async function getEvaluation(ctx: HandlerCtx): Promise<unknown> {
       questionType: q.question_type,
       prepared: q.prepared,
       mainQuestion: q.main_question_text ?? '',
-      sourceTrace: q.source_trace_json,
+      sourceTrace: sanitizeSourceTrace(q.source_trace_json, false),
       boundBaguChunkId: q.bound_bagu_chunk_id ?? '',
       followupCount: q.followup_count,
       followupLimit: q.followup_limit,

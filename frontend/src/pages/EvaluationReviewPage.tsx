@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { BookmarkPlus, Check, Download, Trash2, X } from 'lucide-react';
-import { BaguChunk, InterviewQuestionItem, InterviewRecord, InterviewSession } from '../types';
+import { BookmarkPlus, Check, ChevronDown, ChevronUp, Download, Trash2, X } from 'lucide-react';
+import { isAskedQuestion } from '../domain/interviewEngine';
+import { BaguChunk, InterviewQuestionItem, InterviewRecord, InterviewSession, LinkedBaguEvalItem } from '../types';
 
 const STATUS_LABEL: Record<InterviewSession['status'], string> = {
   in_progress: '进行中',
@@ -16,6 +17,17 @@ const PRACTICE_FLAG_LABEL: Record<string, string> = {
   viewed_analysis: '看过解析',
   asked_copilot: '求助助手',
 };
+
+const QUESTION_STYLE_LABEL: Record<string, string> = {
+  project_blend: '项目×八股融合',
+  bagu_scenario: '场景化八股',
+  direct_original: '原题直问',
+};
+
+function getQuestionStyleLabel(q: InterviewQuestionItem): string {
+  const style = q.evalResult?.questionStyle ?? q.sourceTrace.questionStyle;
+  return (style && QUESTION_STYLE_LABEL[style]) || (q.questionType === 'project' ? '项目深挖' : '八股考察');
+}
 
 interface EvaluationReviewPageProps {
   records: InterviewRecord[];
@@ -49,7 +61,8 @@ export function EvaluationReviewPage({
   const activeRecord =
     records.find((r) => r.session.id === activeRecordId) ?? records[0] ?? null;
   const session = activeRecord?.session ?? fallbackSession;
-  const questions = activeRecord?.questions ?? fallbackQuestions;
+  /** 未出过的计划槽位不进复盘目录、不计入判分与错题收录 */
+  const questions = (activeRecord?.questions ?? fallbackQuestions).filter(isAskedQuestion);
   const [selectedQId, setSelectedQId] = useState(questions[0]?.id ?? '');
   const [checkedIds, setCheckedIds] = useState<string[]>(() =>
     questions.filter((q) => q.evalResult?.recommendMistake || q.isSkipped).map((q) => q.id),
@@ -57,6 +70,11 @@ export function EvaluationReviewPage({
   const [userTouchedCheck, setUserTouchedCheck] = useState(false);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [expandedChunkIds, setExpandedChunkIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setExpandedChunkIds([]);
+  }, [session?.id, selectedQId]);
 
   // 新场次或并发批改逐题回填时自动同步推荐错题，不覆盖用户手动勾选
   useEffect(() => {
@@ -96,6 +114,26 @@ export function EvaluationReviewPage({
   }
 
   const boundBagu = baguChunks.find((b) => b.id === selectedQ.boundBaguChunkId);
+  const linkedTopics: LinkedBaguEvalItem[] =
+    selectedQ.evalResult?.linkedBaguTopics && selectedQ.evalResult.linkedBaguTopics.length > 0
+      ? selectedQ.evalResult.linkedBaguTopics
+      : boundBagu
+        ? [
+            {
+              chunkId: boundBagu.id,
+              title: boundBagu.title,
+              category: boundBagu.category,
+              sourceDoc: boundBagu.sourceDoc,
+              mastered: selectedQ.evalResult ? !selectedQ.isSkipped && selectedQ.evalResult.score >= 6 : undefined,
+            },
+          ]
+        : [];
+
+  const toggleChunkExpand = (chunkId: string) => {
+    setExpandedChunkIds((prev) =>
+      prev.includes(chunkId) ? prev.filter((id) => id !== chunkId) : [...prev, chunkId],
+    );
+  };
 
   const graded = questions.filter((q) => q.evalResult);
   const totalScore = graded.reduce((acc, q) => acc + (q.isSkipped ? 0 : (q.evalResult?.score ?? 0)), 0);
@@ -124,7 +162,11 @@ export function EvaluationReviewPage({
               {records.map((rec) => {
                 const srcLabel =
                   rec.session.sourceMode === 'original_questions' ? '面经原题' : 'Skill 出题';
-                const namePart = rec.session.collectionName ? ` · ${rec.session.collectionName}` : '';
+                const nameLabel =
+                  rec.session.sourceMode === 'original_questions' && rec.session.postTitle
+                    ? rec.session.postTitle
+                    : rec.session.collectionName;
+                const namePart = nameLabel ? ` · ${nameLabel}` : '';
                 const scorePart =
                   typeof rec.session.overallScore === 'number' ? ` · ${rec.session.overallScore}分` : '';
                 return (
@@ -163,7 +205,7 @@ export function EvaluationReviewPage({
                 title="导出复盘（含 AI 辅助生成标识）"
                 onClick={() => {
                   const lines: string[] = [
-                    `# OfferSpec 模拟面试复盘报告`,
+                    `# Vernier 模拟面试复盘报告`,
                     ``,
                     `- 岗位：${activeRecord.session.jobRole}`,
                     `- 模式：${activeRecord.session.mode === 'strict' ? '实战模式' : '练习模式'}`,
@@ -183,12 +225,12 @@ export function EvaluationReviewPage({
                     lines.push(``);
                   }
                   lines.push('---');
-                  lines.push('> AI 生成合成内容标识：本复盘评判、得失点剖析与标准答案由 OfferSpec AI 辅助生成，仅供参考。');
+                  lines.push('> AI 生成合成内容标识：本复盘评判、得失点剖析与标准答案由 Vernier AI 辅助生成，仅供参考。');
                   const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
                   const url = URL.createObjectURL(blob);
                   const a = document.createElement('a');
                   a.href = url;
-                  a.download = `offerspec-review-${activeRecord.session.id.slice(0, 12)}.md`;
+                  a.download = `vernier-review-${activeRecord.session.id.slice(0, 12)}.md`;
                   a.click();
                   URL.revokeObjectURL(url);
                 }}
@@ -257,7 +299,8 @@ export function EvaluationReviewPage({
                     {q.mainQuestion}
                   </div>
                   <div className="tag-row">
-                    {q.questionType === 'project' ? <span className="chip">项目</span> : null}
+                    <span className="chip">{getQuestionStyleLabel(q)}</span>
+                    {q.followupCount > 0 ? <span className="chip">追问 {q.followupCount}</span> : null}
                     {q.practiceFlags.map((f) => (
                       <span key={f} className="chip chip-warn">
                         {PRACTICE_FLAG_LABEL[f] ?? f}
@@ -276,9 +319,7 @@ export function EvaluationReviewPage({
           <div className="pane-toolbar">
             <div className="toolbar-group">
               <span className="list-head-title">第 {selectedQ.seqIndex} 题</span>
-              <span className="chip">
-                {selectedQ.questionType === 'project' ? '项目深挖' : '八股考察'}
-              </span>
+              <span className="chip">{getQuestionStyleLabel(selectedQ)}</span>
             </div>
             <div className="toolbar-group">
               <button
@@ -340,6 +381,36 @@ export function EvaluationReviewPage({
                 </div>
               </div>
 
+              {/* 主问题与追问的完整问答实录 */}
+              <div className="surface-panel">
+                <div className="diff-entry-top">
+                  <span className="diff-section-name">问答实录</span>
+                  <span className="meta-mono">
+                    {selectedQ.qaThread.filter((t) => t.role === 'interviewer' && t.isFollowup).length} 轮追问
+                    {selectedQ.isSkipped ? ' · 本题已跳过' : ''}
+                  </span>
+                </div>
+                <div className="review-thread">
+                  {selectedQ.qaThread.map((turn) => (
+                    <div
+                      key={turn.id}
+                      className={`turn-bubble ${turn.role === 'interviewer' ? 'is-interviewer' : 'is-candidate'}`}
+                    >
+                      <div className="turn-meta">
+                        <span>
+                          {turn.role === 'interviewer'
+                            ? turn.isFollowup
+                              ? `追问 ${turn.followupRound} / ${selectedQ.followupLimit}`
+                              : `主问题 #${selectedQ.seqIndex}`
+                            : '我的作答'}
+                        </span>
+                      </div>
+                      <div style={{ whiteSpace: 'pre-line' }}>{turn.content}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
               {/* 双向复盘溯源 */}
               <div className="trace-grid">
                 <div className="trace-block">
@@ -368,6 +439,69 @@ export function EvaluationReviewPage({
                   </div>
                 </div>
               </div>
+
+              {/* 融合八股考点揭秘与原文展开 */}
+              {linkedTopics.length > 0 ? (
+                <div className="surface-panel">
+                  <div className="diff-entry-top">
+                    <span className="diff-section-name">融合八股考点</span>
+                    <span className="meta-mono">{linkedTopics.length} 项</span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-xs)' }}>
+                    {linkedTopics.map((topic) => {
+                      const isExpanded = expandedChunkIds.includes(topic.chunkId);
+                      const chunk = baguChunks.find((b) => b.id === topic.chunkId);
+                      return (
+                        <div key={topic.chunkId} className="trace-block">
+                          <div className="diff-entry-top">
+                            <div className="toolbar-group">
+                              <span className="chip">{topic.category}</span>
+                              <span className="diff-section-name">{topic.title}</span>
+                            </div>
+                            <div className="toolbar-group">
+                              {typeof topic.mastered === 'boolean' ? (
+                                <span className={`chip ${topic.mastered ? 'chip-success' : 'chip-warn'}`}>
+                                  {topic.mastered ? '已掌握' : '待补强'}
+                                </span>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                style={{ padding: '2px 8px' }}
+                                onClick={() => toggleChunkExpand(topic.chunkId)}
+                              >
+                                {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                <span>{isExpanded ? '收起' : '原文'}</span>
+                              </button>
+                            </div>
+                          </div>
+                          {topic.focusAngle || topic.note ? (
+                            <div className="macro-text">
+                              {[topic.focusAngle, topic.note].filter(Boolean).join(' · ')}
+                            </div>
+                          ) : null}
+                          {isExpanded ? (
+                            chunk ? (
+                              <div className="md-compact">
+                                <ReactMarkdown remarkPlugins={[remarkGfm]}>{chunk.contentMd}</ReactMarkdown>
+                              </div>
+                            ) : (
+                              <span className="meta-mono">{topic.sourceDoc || '知识库未包含该原文切片'}</span>
+                            )
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : selectedQ.questionType === 'project' ? (
+                <div className="surface-panel">
+                  <div className="diff-entry-top">
+                    <span className="diff-section-name">融合八股考点</span>
+                    <span className="chip">纯项目工程链路考察</span>
+                  </div>
+                </div>
+              ) : null}
             </div>
           </div>
         </section>

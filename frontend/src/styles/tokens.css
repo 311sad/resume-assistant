@@ -19,7 +19,7 @@
   --text-2xl: 1.65rem;
   --text-3xl: 2rem;
   --text-display-s: 1.35rem;
-  --text-display: 1.5rem;
+  --text-display: calc(1.5rem * var(--site-type));
   --text-section: 1.125rem;
   --text-title: 0.9375rem;
   --text-lead: 0.9375rem;
@@ -27,12 +27,12 @@
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-  --dur-micro: 120ms;
-  --dur-short: 220ms;
-  --dur-long: 380ms;
+  --dur-micro: calc(120ms * var(--site-motion));
+  --dur-short: calc(220ms * var(--site-motion));
+  --dur-long: calc(380ms * var(--site-motion));
 
   --container: 1600px;
-  --gutter: 24px;
+  --gutter: calc(24px * var(--site-space));
   --gap-columns: 24px;
   --section-gap-s: 80px;
   --section-gap: 120px;
@@ -77,6 +77,7 @@
   --color-focus: oklch(80% 0.10 274);
 
   --color-accent-2: oklch(83% 0.095 62);
+  --color-warn: oklch(83% 0.095 62);
   --color-warn-surface: oklch(26% 0.042 62);
   --color-warn-border: oklch(42% 0.065 62);
 
@@ -106,11 +107,25 @@
   --display-weight: 600;
 
   /* Radii */
-  --radius-card: 14px;
+  --radius-card: var(--site-radius);
   --radius-inner: 10px;
   --radius-control: 8px;
   --radius-seg: 6px;
   --radius-pill: 999px;
   --rule-hair: 1px;
   --topbar-height: 66px;
+
+  /* Sites design variables (Nudge bridge; overridden by site.design.css) */
+  --site-bg: var(--color-paper);
+  --site-fg: var(--color-ink);
+  --site-accent: var(--color-accent);
+  --site-on-accent: var(--color-accent-ink);
+  --site-surface: var(--color-paper-2);
+  --site-muted: var(--color-muted);
+  --site-border: var(--color-rule);
+  --site-font: var(--font-body);
+  --site-radius: 14px;
+  --site-space: 1;
+  --site-type: 1;
+  --site-motion: 1;
 }

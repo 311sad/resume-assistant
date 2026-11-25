@@ -134,8 +134,12 @@ const INTERN_SEED = {
     company: '某大模型应用团队',
     role: 'AI Agent 开发实习生',
     period: '2026.07 - 2026.09',
-    highlights:
-      '参与内部文档问答 Agent 迭代，搭建离线 50 题评测集与自动化回归脚本\n优化工具调用参数校验与超时重试机制，将接口异常中断率降低 35%',
+    highlights: [
+      '业务流程编排：参与企业内部研发与售后文档问答 Agent 迭代，基于 LangGraph 串联意图路由、文档检索、工具查询与生成校验四阶段有界状态机，降低复杂多轮对话中的任务跑偏率',
+      '工具调用治理：封装工单查询、日志检索等外部接口为标准化 Function Calling 工具，补齐 Pydantic 参数强校验、指数退避重试与超时熔断机制，将工具链路异常中断率降低 35%',
+      '上下文与拒答控制：设计滑动窗口 + 阶段性结构化摘要策略压缩长会话历史，并在生成前加入证据置信度校验，对低可信度与知识库未覆盖问题触发安全拒答并引导转人工',
+      '离线评测与回归：搭建覆盖 50 道高频真实问答与边界异常的离线评测集及自动化回归脚本，每次修改 Prompt 或召回参数均对比命中率与格式合规率，推动问题闭环回流知识库',
+    ].join('\n'),
   },
 };
 
@@ -146,11 +150,16 @@ const PROJ_RAG = {
   fields: {
     name: '多源技术文档混合检索问答 Agent',
     period: '2026.06 - 2026.10',
-    stack: 'Python / FastAPI / LangChain / SQLite',
+    stack: 'Python / FastAPI / LangGraph / LangChain / ChromaDB / SQLite',
     role: '检索与问答链路负责人',
-    description: '面向校园实验室搭建多格式技术文档（PDF / Markdown）知识问答系统，支持多轮追问与原文引用定位。',
-    highlights:
-      '使用 LangChain 和向量库搭建了文档问答系统，提升了检索准确率\n基于 FastAPI 实现 SSE 流式输出，并在服务端增加单 IP 频次限流与超时重试',
+    description:
+      '面向校园实验室与开源技术栈搭建多格式文档（PDF / Markdown / 接口手册）智能问答系统，支持多轮追问、来源切片溯源与跨文档对比分析。',
+    highlights: [
+      '多格式解析与切片：构建 PDF / Markdown 结构化解析管线，按标题层级与语义边界拆分父子文档块（子块用于高精召回、父块补充生成上下文），并携带来源文档与模块元数据过滤',
+      '混合召回与生成：使用 LangChain 和向量库搭建了文档问答系统，提升了检索准确率，并尝试引入关键词与向量双路召回及重排机制改善专有名词与报错码的命中表现',
+      '流式服务与容错：基于 FastAPI 实现 SSE 流式增量输出，服务端增加单 IP 频次限流、上游模型超时重试及结构化引用锚点解析，保证多轮问答可回溯到原文段落',
+      '可观测与样本分析：记录单次问答的检索耗时、召回切片得分与生成 Token 消耗，整理常见漏召与幻觉样本用于迭代切分粒度与提示词约束',
+    ].join('\n'),
   },
 };
 
@@ -161,11 +170,16 @@ const PROJ_REVIEW = {
   fields: {
     name: '自动化代码审校工作流',
     period: '2026.02 - 2026.05',
-    stack: 'Python / AST 规则 / OpenAI SDK',
+    stack: 'Python / AST / FastAPI / OpenAI SDK / SQLite',
     role: '独立开发',
-    description: '面向 Python 数据泄露与安全隐患场景构建静态规则 + 大模型两阶段代码审校流水线，提供行级 Diff 建议。',
-    highlights:
-      '封装统一 OpenAI SDK 路由层，支持不同环节灵活切换轻量模型与推理模型\n通过确定性静态规则前置过滤低价值文件，单次审校平均 Token 消耗下降 42%',
+    description:
+      '面向 Python 项目的数据泄露、权限越界与异常吞没等工程隐患，构建「确定性静态规则前置过滤 + 大模型分阶段审校」自动化工作流，输出可执行的行级 Diff 建议与风险分级。',
+    highlights: [
+      '两阶段流水线：先通过 Python AST 静态分析筛除低风险变更与格式化噪声，仅将涉及敏感数据流、异常处理与外部调用的代码块送入大模型深审，单次审校平均 Token 消耗下降 42%',
+      '分阶段模型路由：封装统一 OpenAI SDK 路由层，支持不同环节灵活切换轻量模型与推理模型，并为关键审校节点配置 JSON Schema 强校验与解析失败自动重试',
+      '行级 Diff 与上下文裁剪：基于 Git Diff 与 AST 作用域自动提取最小完整函数上下文，控制单次输入窗口规模，确保输出的代码修改建议可直接对照原文件行号定位',
+      '任务持久化与复盘：使用 SQLite 持久化审校记录、规则命中统计与人工采纳反馈，建立误报样本清单反向迭代静态规则与审校提示词',
+    ].join('\n'),
   },
 };
 
@@ -244,53 +258,121 @@ export const INITIAL_RESUME_VERSIONS: ResumeVersion[] = [
 
 export const INITIAL_DIFF_SUGGESTIONS: DiffSuggestion[] = [
   {
-    id: 'diff-1',
+    id: 'diff-1-b1',
     moduleKey: 'project',
     moduleLabel: '项目经历',
     itemId: 'item:project:1',
     itemTitle: '多源技术文档混合检索问答 Agent',
-    originalMd: '使用 LangChain 和向量库搭建了文档问答系统，提升了检索准确率。',
+    originalMd:
+      '混合召回与生成：使用 LangChain 和向量库搭建了文档问答系统，提升了检索准确率，并尝试引入关键词与向量双路召回及重排机制改善专有名词与报错码的命中表现',
     suggestedMd:
-      '针对专有名词与报错码的纯向量漏召问题，构建 BM25 + 稠密向量 RRF 混合召回管线，在 [待补充真实数值] 人工标注问答集上对比纯向量检索的 Top-5 命中率，并按文档类型前置元数据过滤以降低跨文档幻觉。',
+      '混合召回与生成：针对专有名词与报错码的纯向量漏召问题，构建 BM25 + 稠密向量 RRF 混合召回与 Cross-Encoder 重排管线，在 [待补充真实数值] 人工标注问答集上对比纯向量检索的 Top-5 命中率，并前置文档元数据过滤降低跨文档幻觉',
     fieldPatches: [
       {
         fieldKey: 'highlights',
-        fieldLabel: '项目亮点',
-        originalValue: PROJ_RAG.fields.highlights,
-        suggestedValue: PROJ_RAG.fields.highlights.replace(
-          '使用 LangChain 和向量库搭建了文档问答系统，提升了检索准确率',
-          '针对专有名词与报错码的纯向量漏召问题，构建 BM25 + 稠密向量 RRF 混合召回管线，在 [待补充真实数值] 人工标注问答集上对比纯向量检索的 Top-5 命中率，并按文档类型前置元数据过滤以降低跨文档幻觉',
-        ),
+        fieldLabel: '项目亮点2',
+        bulletIndex: 1,
+        originalValue:
+          '混合召回与生成：使用 LangChain 和向量库搭建了文档问答系统，提升了检索准确率，并尝试引入关键词与向量双路召回及重排机制改善专有名词与报错码的命中表现',
+        suggestedValue:
+          '混合召回与生成：针对专有名词与报错码的纯向量漏召问题，构建 BM25 + 稠密向量 RRF 混合召回与 Cross-Encoder 重排管线，在 [待补充真实数值] 人工标注问答集上对比纯向量检索的 Top-5 命中率，并前置文档元数据过滤降低跨文档幻觉',
       },
     ],
     reasons: [
-      '原句属于高度同质化泛述，既没有检索策略也没有评测视角。',
+      '第 2 条属于高度同质化泛述，既没有明确检索策略也没有评测口径。',
       '重排为「失效场景 → 混合召回 → 离线评测」结构；缺失数值用占位符留白以避免编造。',
     ],
     riskWarnings: [
       '写入 RRF 混合检索后，一面高频追问：纯向量在什么场景下会失效？RRF 公式里平滑常数 k 的作用是什么？',
     ],
+    exemplarRefs: [
+      {
+        id: 'ex-rag-1',
+        title: 'AI Agent 标杆范本 · project',
+        excerpt: '针对专有名词与错误码的稠密向量语义漂移，设计 BM25 + Dense 双路召回与 RRF 融合，在 120 题评测集上 Top-5 Recall 提升至 91.2%。',
+      },
+    ],
+    status: 'pending',
+  },
+  {
+    id: 'diff-1-b2',
+    moduleKey: 'project',
+    moduleLabel: '项目经历',
+    itemId: 'item:project:1',
+    itemTitle: '多源技术文档混合检索问答 Agent',
+    originalMd:
+      '流式服务与容错：基于 FastAPI 实现 SSE 流式增量输出，服务端增加单 IP 频次限流、上游模型超时重试及结构化引用锚点解析，保证多轮问答可回溯到原文段落',
+    suggestedMd:
+      '流式服务与容错：基于 FastAPI 实现 SSE 流式增量输出与分阶段超时预算控制，服务端补齐单 IP 滑动窗口限流、上游模型指数退避重试及解析层原文引用校验，将端到端首字延迟控制在 [待补充真实数值] 内',
+    fieldPatches: [
+      {
+        fieldKey: 'highlights',
+        fieldLabel: '项目亮点3',
+        bulletIndex: 2,
+        originalValue:
+          '流式服务与容错：基于 FastAPI 实现 SSE 流式增量输出，服务端增加单 IP 频次限流、上游模型超时重试及结构化引用锚点解析，保证多轮问答可回溯到原文段落',
+        suggestedValue:
+          '流式服务与容错：基于 FastAPI 实现 SSE 流式增量输出与分阶段超时预算控制，服务端补齐单 IP 滑动窗口限流、上游模型指数退避重试及解析层原文引用校验，将端到端首字延迟控制在 [待补充真实数值] 内',
+      },
+    ],
+    reasons: [
+      '第 3 条已覆盖限流与重试动作，但缺少具体算法策略（滑动窗口/指数退避）和首字延迟（TTFT）观测口径。',
+    ],
+    riskWarnings: [
+      '面试官可能顺着「超时重试」追问：单次超时与整体任务超时如何分配预算？流式中断如何做幂等恢复？',
+    ],
     exemplarRefs: [],
     status: 'pending',
   },
   {
-    id: 'diff-2',
+    id: 'diff-1-b3',
+    moduleKey: 'project',
+    moduleLabel: '项目经历',
+    itemId: 'item:project:1',
+    itemTitle: '多源技术文档混合检索问答 Agent',
+    originalMd:
+      '可观测与样本分析：记录单次问答的检索耗时、召回切片得分与生成 Token 消耗，整理常见漏召与幻觉样本用于迭代切分粒度与提示词约束',
+    suggestedMd:
+      '可观测与样本分析：沉淀覆盖 [待补充真实数值] 高频与边界问题的离线回归集，串联检索耗时、召回得分与 Token 消耗追踪链路，定位并修复长表截断与跨文档幻觉两类典型 Badcase',
+    fieldPatches: [
+      {
+        fieldKey: 'highlights',
+        fieldLabel: '项目亮点4',
+        bulletIndex: 3,
+        originalValue:
+          '可观测与样本分析：记录单次问答的检索耗时、召回切片得分与生成 Token 消耗，整理常见漏召与幻觉样本用于迭代切分粒度与提示词约束',
+        suggestedValue:
+          '可观测与样本分析：沉淀覆盖 [待补充真实数值] 高频与边界问题的离线回归集，串联检索耗时、召回得分与 Token 消耗追踪链路，定位并修复长表截断与跨文档幻觉两类典型 Badcase',
+      },
+    ],
+    reasons: [
+      '第 4 条停留在“记录日志与整理样本”的流水账阶段，建议落到具体的回归评测集与典型 Badcase 闭环。',
+    ],
+    riskWarnings: [
+      '若写出典型 Badcase 归因，面试时请准备 1 个真实漏召或幻觉案例及对应的切分/Prompt 修复前后对比。',
+    ],
+    exemplarRefs: [],
+    status: 'pending',
+  },
+  {
+    id: 'diff-2-b0',
     moduleKey: 'project',
     moduleLabel: '项目经历',
     itemId: 'item:project:2',
     itemTitle: '自动化代码审校工作流',
-    originalMd: '封装统一 OpenAI SDK 路由层，支持不同环节灵活切换轻量模型与推理模型。',
+    originalMd:
+      '封装统一 OpenAI SDK 路由层，支持不同环节灵活切换轻量模型与推理模型，降低平均调用成本。',
     suggestedMd:
-      '设计分阶段模型路由与 JSON Schema 自愈校验层，按任务复杂度隔离轻量模型与推理模型，配合超时重试与最大轮次熔断控制单次任务成本。',
+      '设计分阶段模型路由与 JSON Schema 自愈校验层，按任务复杂度隔离轻量模型与推理模型，配合超时重试与最大轮次熔断控制单次任务成本，平均单次调用成本降低 [待补充真实数值]。',
     fieldPatches: [
       {
         fieldKey: 'highlights',
-        fieldLabel: '项目亮点',
-        originalValue: PROJ_REVIEW.fields.highlights,
-        suggestedValue: PROJ_REVIEW.fields.highlights.replace(
-          '封装统一 OpenAI SDK 路由层，支持不同环节灵活切换轻量模型与推理模型',
-          '设计分阶段模型路由与 JSON Schema 自愈校验层，按任务复杂度隔离轻量模型与推理模型，配合超时重试与最大轮次熔断控制单次任务成本',
-        ),
+        fieldLabel: '项目亮点2',
+        bulletIndex: 1,
+        originalValue:
+          '封装统一 OpenAI SDK 路由层，支持不同环节灵活切换轻量模型与推理模型，降低平均调用成本。',
+        suggestedValue:
+          '设计分阶段模型路由与 JSON Schema 自愈校验层，按任务复杂度隔离轻量模型与推理模型，配合超时重试与最大轮次熔断控制单次任务成本，平均单次调用成本降低 [待补充真实数值]。',
       },
     ],
     reasons: ['目标 JD 明确强调 Tool Use 边界校验与容错重试，把工程护栏显性化可拉开与套壳项目的差距。'],

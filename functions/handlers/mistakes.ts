@@ -49,45 +49,52 @@ export async function commitMistakesBatch(ctx: HandlerCtx): Promise<unknown> {
 
   const rows: Array<Omit<MistakeRow, 'created_at' | 'review_count'>> = [];
 
+  let loadedFromSession = false;
   if (sessionId && questionIds.length > 0) {
     const found = await ctx.services.interviews.getSession(ctx.clientId, sessionId);
-    if (!found) throw new ApiError('NOT_FOUND', `面试会话 ${sessionId} 不存在`);
-    for (const qid of questionIds) {
-      const q = found.questions.find((item) => item.id === qid);
-      if (!q || !q.eval_result_json) continue;
-      const evalRes = q.eval_result_json;
-      const bagu = q.bound_bagu_chunk_id
-        ? await ctx.services.knowledge.getBagu(ctx.clientId, q.bound_bagu_chunk_id)
-        : null;
-      const candSummary = q.is_skipped
-        ? '练习模式已跳过本题'
-        : q.qa_thread_json
-            .filter((t) => t.role === 'candidate')
-            .map((t) => String(t.content ?? ''))
-            .join(' / ') || '未作答';
-      rows.push({
-        id: deterministicOpId('mistake', ctx.clientId, q.id),
-        client_id: ctx.clientId,
-        session_id: found.session.id,
-        question_id: q.id,
-        job_role: found.session.job_role,
-        skill_name: String(q.source_trace_json?.skillTopic ?? ''),
-        main_question_text: q.main_question_text ?? '',
-        user_answer_summary: candSummary,
-        qa_thread_json: q.qa_thread_json,
-        deduction_reasons_json: Array.isArray(evalRes.missedPoints) ? (evalRes.missedPoints as string[]) : [],
-        standard_answer_md: String(evalRes.standardAnswerMd ?? ''),
-        bound_bagu_chunk_id: q.bound_bagu_chunk_id,
-        bagu_source_doc: bagu?.source_doc ?? '内置八股切片库',
-        bagu_source_quote: String(evalRes.baguSourceQuote ?? ''),
-        bagu_snapshot_md: bagu?.content_md ?? String(evalRes.standardAnswerMd ?? ''),
-        score: q.is_skipped ? 0 : Number(evalRes.score ?? 0),
-        max_score: Number(evalRes.maxScore ?? 10),
-        practice_flags_json: q.practice_flags_json,
-        mastery_status: 'unmastered',
-      });
+    if (!found && rawItems.length === 0) {
+      throw new ApiError('NOT_FOUND', `面试会话 ${sessionId} 不存在`);
     }
-  } else if (rawItems.length > 0) {
+    if (found) {
+      loadedFromSession = true;
+      for (const qid of questionIds) {
+        const q = found.questions.find((item) => item.id === qid);
+        if (!q || !q.eval_result_json) continue;
+        const evalRes = q.eval_result_json;
+        const bagu = q.bound_bagu_chunk_id
+          ? await ctx.services.knowledge.getBagu(ctx.clientId, q.bound_bagu_chunk_id)
+          : null;
+        const candSummary = q.is_skipped
+          ? '练习模式已跳过本题'
+          : q.qa_thread_json
+              .filter((t) => t.role === 'candidate')
+              .map((t) => String(t.content ?? ''))
+              .join(' / ') || '未作答';
+        rows.push({
+          id: deterministicOpId('mistake', ctx.clientId, q.id),
+          client_id: ctx.clientId,
+          session_id: found.session.id,
+          question_id: q.id,
+          job_role: found.session.job_role,
+          skill_name: String(q.source_trace_json?.skillTopic ?? ''),
+          main_question_text: q.main_question_text ?? '',
+          user_answer_summary: candSummary,
+          qa_thread_json: q.qa_thread_json,
+          deduction_reasons_json: Array.isArray(evalRes.missedPoints) ? (evalRes.missedPoints as string[]) : [],
+          standard_answer_md: String(evalRes.standardAnswerMd ?? ''),
+          bound_bagu_chunk_id: q.bound_bagu_chunk_id,
+          bagu_source_doc: bagu?.source_doc ?? '内置八股切片库',
+          bagu_source_quote: String(evalRes.baguSourceQuote ?? ''),
+          bagu_snapshot_md: bagu?.content_md ?? String(evalRes.standardAnswerMd ?? ''),
+          score: q.is_skipped ? 0 : Number(evalRes.score ?? 0),
+          max_score: Number(evalRes.maxScore ?? 10),
+          practice_flags_json: q.practice_flags_json,
+          mastery_status: 'unmastered',
+        });
+      }
+    }
+  }
+  if (!loadedFromSession && rawItems.length > 0) {
     for (const raw of rawItems) {
       if (!raw || typeof raw !== 'object') continue;
       const m = raw as Record<string, unknown>;

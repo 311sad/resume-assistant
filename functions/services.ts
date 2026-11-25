@@ -5,7 +5,7 @@
  * 行类型字段名与 db/schema.sql 完全一致（snake_case），映射到前端 camelCase 由 handlers 负责。
  */
 
-import type { LlmRouter, LlmConfigMap, LlmEnvDefaults } from './_shared/llm_router.ts';
+import type { LlmRouter, LlmConfigMap, LlmEnvDefaults, LocalEmbedPort } from './_shared/llm_router.ts';
 import type { OpStore } from './_shared/ops.ts';
 import type { ResumeModules } from './_shared/resume_schema.ts';
 
@@ -155,6 +155,18 @@ export interface MistakeRow {
 
 /* --------------------------------------------------------------------- 端口 */
 
+export interface EmbeddingBatchUpdateItem {
+  clientId: string;
+  id: string;
+  vector: number[];
+  dim: number;
+}
+
+export interface PendingEmbeddingQueryOptions {
+  limit?: number;
+  afterId?: string;
+}
+
 export interface KnowledgePort {
   listBaguForSearch(filter: {
     clientId: string;
@@ -176,8 +188,30 @@ export interface KnowledgePort {
     embeddingReady: number;
     total: number;
   }>;
+  diagnose?(): Promise<Record<string, string>>;
   insertBaguChunks(rows: BaguChunkRow[]): Promise<number>;
   setBaguEmbedding(clientId: string, id: string, vector: number[], dim: number): Promise<void>;
+  setBaguEmbeddingsBatch?(items: EmbeddingBatchUpdateItem[]): Promise<void>;
+  listBaguPendingEmbedding(
+    clientId: string,
+    force: boolean,
+    options?: PendingEmbeddingQueryOptions,
+  ): Promise<BaguChunkRow[]>;
+  listExemplarPendingEmbedding(
+    clientId: string,
+    force: boolean,
+    options?: PendingEmbeddingQueryOptions,
+  ): Promise<ExemplarChunkRow[]>;
+  setExemplarEmbedding(clientId: string, id: string, vector: number[], dim: number): Promise<void>;
+  setExemplarEmbeddingsBatch?(items: EmbeddingBatchUpdateItem[]): Promise<void>;
+  embeddingStats(clientId: string): Promise<{
+    bagu: { total: number; ready: number; pending: number };
+    exemplars: { total: number; ready: number; pending: number };
+    total: number;
+    ready: number;
+    pending: number;
+    dims: number[];
+  }>;
   insertExemplarChunks(rows: ExemplarChunkRow[]): Promise<number>;
   listExemplar(filter: {
     clientId: string;
@@ -217,6 +251,11 @@ export interface ResumePort {
   appendVersion(input: Omit<ResumeVersionRow, 'created_at' | 'version_no'>): Promise<ResumeVersionRow>;
   rename(clientId: string, resumeId: string, title: string): Promise<ResumeRow | null>;
   softDelete(clientId: string, resumeId: string): Promise<boolean>;
+  softDeleteVersion?(
+    clientId: string,
+    resumeId: string,
+    versionId: string,
+  ): Promise<{ deleted: boolean; reason?: 'last_version' | 'not_found'; nextCurrentVersionId?: string | null }>;
   updateVersion(
     clientId: string,
     resumeId: string,
@@ -284,6 +323,27 @@ export interface StoragePort {
   get(clientId: string, storageKey: string): Promise<{ meta: StoredObject; bytes: Uint8Array } | null>;
 }
 
+export interface LocalFolderFileEntry {
+  relativePath: string;
+  size: number;
+}
+
+export interface LocalFolderResolveInput {
+  folderName: string;
+  files?: LocalFolderFileEntry[];
+}
+
+export interface LocalFolderPickResult {
+  cancelled: boolean;
+  path: string;
+  name: string;
+  hasModelFiles: boolean;
+  detectedFiles: string[];
+  resolvedOnDisk?: boolean;
+}
+
+export type PickLocalFolderPort = (hint?: LocalFolderResolveInput) => Promise<LocalFolderPickResult>;
+
 export interface Services {
   knowledge: KnowledgePort;
   personas: PersonaPort;
@@ -292,6 +352,8 @@ export interface Services {
   interviews: InterviewPort;
   mistakes: MistakePort;
   storage: StoragePort;
+  localEmbed?: LocalEmbedPort;
+  pickLocalFolder?: PickLocalFolderPort;
   llm: LlmPort;
   ops: OpStore;
   now(): number;

@@ -4,7 +4,13 @@
  */
 
 import { ApiError } from '../_shared/http.ts';
-import { LLM_STAGES } from '../_shared/llm_router.ts';
+import {
+  isLocalSentenceTransformersUrl,
+  isUnsupportedDimensionError,
+  LLM_STAGES,
+  parsePositiveInt,
+  shouldDisableThinking,
+} from '../_shared/llm_router.ts';
 import type { HandlerCtx } from '../context.ts';
 
 type CatalogModelKind = 'chat' | 'vision' | 'asr' | 'tts' | 'embedding';
@@ -275,11 +281,17 @@ function isLocalUrl(parsed: URL): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1';
 }
 
+function envValue(name: string): string {
+  // Deno 运行时没有 process；Sites 环境下统一回退为空，BYOK 仍以请求头为准
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  return env?.[name] ?? '';
+}
+
 function resolveEffectiveApiKey(baseUrl: string, rawKey: unknown): string {
   const cleaned = sanitizeApiKey(rawKey);
   if (cleaned) return cleaned;
-  const envBase = process.env.LLM_BASE_URL ?? '';
-  const envKey = sanitizeApiKey(process.env.LLM_API_KEY ?? '');
+  const envBase = envValue('LLM_BASE_URL');
+  const envKey = sanitizeApiKey(envValue('LLM_API_KEY'));
   if (envKey && envBase && normalizeUrlKey(envBase) === normalizeUrlKey(baseUrl)) {
     return envKey;
   }
@@ -343,6 +355,27 @@ function formatUpstreamHttpError(status: number, detail: string, scene: 'discove
   return `上游返回 HTTP ${status}${suffix}`;
 }
 
+/**
+ * qwen-mt 系列是百炼的翻译专用模型：走多模态翻译接口，必须携带 input.target_lang（或 translation_options），
+ * 不实现 OpenAI 对话协议，无法用于简历分析/面试等对话阶段。
+ */
+const TRANSLATION_MODEL_HINT = /(^|[-_/])qwen-mt([-_]|$)/i;
+const TRANSLATION_PARAM_ERROR = /translation_options|missing required field:\s*input\.(target_lang|source_texts)/i;
+
+function translationModelMessage(model: string): string {
+  return `${model} 是专用翻译模型（上游要求 input.target_lang / translation_options 等翻译参数），不支持通用对话协议，无法用于简历分析、模拟面试等阶段；请改用通用对话模型（如 qwen-plus、qwen3-max、deepseek-chat）`;
+}
+
+function describeFetchError(err: unknown, endpoint: string): string {
+  const e = err instanceof Error ? err : new Error(String(err));
+  const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+  const causePart = cause
+    ? [cause.code, cause.message].filter(Boolean).join(': ')
+    : '';
+  const detail = causePart ? `${e.message}（${causePart}）` : e.message;
+  return `${detail} [目标: ${endpoint}]`;
+}
+
 /** 按用户手动触发：向指定供应商的 OpenAI 兼容 /models 端点拉取可用模型列表 */
 export async function discoverProviderModels(ctx: HandlerCtx): Promise<unknown> {
   const body = (ctx.req.body && typeof ctx.req.body === 'object' ? ctx.req.body : {}) as {
@@ -352,6 +385,17 @@ export async function discoverProviderModels(ctx: HandlerCtx): Promise<unknown> 
   const baseUrlRaw = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
   if (!baseUrlRaw) {
     throw new ApiError('VALIDATION_FAILED', '请先在「连接设置」填写 API 地址 (Base URL)');
+  }
+  if (isLocalSentenceTransformersUrl(baseUrlRaw)) {
+    return {
+      endpoint: baseUrlRaw,
+      count: 3,
+      models: [
+        { model: 'BAAI/bge-small-zh-v1.5', kind: 'embedding' },
+        { model: 'BAAI/bge-m3', kind: 'embedding' },
+        { model: 'BAAI/bge-large-zh-v1.5', kind: 'embedding' },
+      ],
+    };
   }
 
   const parsed = validateDiscoverUrl(baseUrlRaw);
@@ -368,7 +412,12 @@ export async function discoverProviderModels(ctx: HandlerCtx): Promise<unknown> 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(endpoint, { method: 'GET', headers, signal: controller.signal });
+    let res = await fetch(endpoint, { method: 'GET', headers, signal: controller.signal });
+    // Ollama 原生兼容：若 /v1/models 失败，自动回退探测 /api/tags
+    if (!res.ok && isLocalUrl(parsed) && parsed.port === '11434') {
+      const tagsUrl = `${parsed.origin}/api/tags`;
+      res = await fetch(tagsUrl, { method: 'GET', headers, signal: controller.signal });
+    }
     if (!res.ok) {
       const detail = await extractUpstreamError(res);
       throw new ApiError('LLM_UPSTREAM_ERROR', formatUpstreamHttpError(res.status, detail, 'discover'), {
@@ -406,7 +455,7 @@ export async function discoverProviderModels(ctx: HandlerCtx): Promise<unknown> 
     const isAbort = err instanceof Error && err.name === 'AbortError';
     throw new ApiError(
       isAbort ? 'LLM_TIMEOUT' : 'LLM_UPSTREAM_ERROR',
-      isAbort ? '拉取供应商模型列表超时' : `无法连接供应商模型列表：${(err as Error).message}`,
+      isAbort ? `拉取供应商模型列表超时 [目标: ${endpoint}]` : `无法连接供应商模型列表：${describeFetchError(err, endpoint)}`,
       { status: isAbort ? 504 : 502 },
     );
   } finally {
@@ -422,17 +471,55 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
     model?: unknown;
     kind?: unknown;
     tokenParam?: unknown;
+    embedDim?: unknown;
+    embedNorm?: unknown;
   };
   const baseUrlRaw = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
   const model = typeof body.model === 'string' ? body.model.trim() : '';
   const kind = (typeof body.kind === 'string' ? body.kind : 'chat') as CatalogModelKind;
   const tokenParam = body.tokenParam === 'max_tokens' ? 'max_tokens' : 'max_completion_tokens';
+  const embedDim = parsePositiveInt(body.embedDim);
+  const embedNorm = body.embedNorm !== false;
 
   if (!baseUrlRaw) {
     throw new ApiError('VALIDATION_FAILED', '请先在「连接设置」填写 API 地址');
   }
   if (!model) {
-    throw new ApiError('VALIDATION_FAILED', '请先选择或输入模型名称');
+    throw new ApiError('VALIDATION_FAILED', '请先选择或输入模型名称（本机模型可填文件夹绝对路径）');
+  }
+  if ((kind === 'chat' || kind === 'vision') && TRANSLATION_MODEL_HINT.test(model)) {
+    throw new ApiError('VALIDATION_FAILED', translationModelMessage(model));
+  }
+
+  // 本机直读权重目录（Python sentence-transformers）
+  if (isLocalSentenceTransformersUrl(baseUrlRaw)) {
+    if (!ctx.services.localEmbed) {
+      throw new ApiError(
+        'VALIDATION_FAILED',
+        '当前服务端环境未启用本机 Python 向量引擎（仅本地 server/ 支持 local://sentence-transformers）',
+      );
+    }
+    try {
+      const out = await ctx.services.localEmbed.test(model, {
+        ...(embedDim ? { dim: embedDim } : {}),
+        normalize: embedNorm,
+      });
+      return {
+        ok: true,
+        latencyMs: Math.max(1, out.latencyMs),
+        endpoint: baseUrlRaw,
+        model,
+        kind: 'embedding',
+        dim: out.dim,
+        device: out.device,
+      };
+    } catch (err) {
+      throw new ApiError(
+        'LLM_UPSTREAM_ERROR',
+        `本机向量模型加载失败：${err instanceof Error ? err.message : String(err)}`,
+        { status: 502 },
+      );
+    }
   }
 
   const parsed = validateDiscoverUrl(baseUrlRaw);
@@ -451,19 +538,40 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
   const startedAt = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
+  let endpoint = cleanBase;
+
+  let dimFallback = false;
 
   try {
-    let endpoint = '';
     let res: Response;
 
     if (kind === 'embedding') {
       endpoint = `${cleanBase}/embeddings`;
+      const makeEmbedBody = (withDim: boolean) =>
+        JSON.stringify(withDim && embedDim ? { model, input: 'ping', dimensions: embedDim } : { model, input: 'ping' });
       res = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ model, input: 'ping' }),
+        body: makeEmbedBody(Boolean(embedDim)),
         signal: controller.signal,
       });
+      // 若上游模型不支持自定义 dimensions（常见 400），自动去掉 dimensions 重试一次
+      if (res.status === 400 && embedDim) {
+        const errText = await extractUpstreamError(res);
+        if (isUnsupportedDimensionError(errText)) {
+          dimFallback = true;
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers,
+            body: makeEmbedBody(false),
+            signal: controller.signal,
+          });
+        } else {
+          throw new ApiError('LLM_UPSTREAM_ERROR', formatUpstreamHttpError(400, errText, 'test'), {
+            status: 502,
+          });
+        }
+      }
     } else if (kind === 'asr' || kind === 'tts') {
       endpoint = `${cleanBase}/models`;
       res = await fetch(endpoint, {
@@ -473,55 +581,129 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
       });
     } else {
       endpoint = `${cleanBase}/chat/completions`;
-      const makeChatBody = (limitKey: 'max_completion_tokens' | 'max_tokens') =>
+      const thinkingModel = shouldDisableThinking(model, cleanBase);
+      let withThinkingOff = thinkingModel;
+      let limitKey: 'max_completion_tokens' | 'max_tokens' = tokenParam;
+      const makeChatBody = () =>
         JSON.stringify({
           model,
           messages: [{ role: 'user', content: 'ping' }],
           [limitKey]: 1,
           stream: false,
+          ...(withThinkingOff ? { enable_thinking: false } : {}),
         });
       res = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: makeChatBody(tokenParam),
+        body: makeChatBody(),
         signal: controller.signal,
       });
-      // 若兼容层不认 max_completion_tokens（常见 400），自动用 max_tokens 重试一次
-      if (res.status === 400 && tokenParam === 'max_completion_tokens') {
-        const errText = await extractUpstreamError(res);
-        if (/max_completion_tokens|unknown|unrecognized|unsupported/i.test(errText)) {
-          res = await fetch(endpoint, {
-            method: 'POST',
-            headers,
-            body: makeChatBody('max_tokens'),
-            signal: controller.signal,
-          });
+      // 兼容层可能不认 enable_thinking 或 max_completion_tokens：按上游报错逐项降级重试
+      for (let attempt = 0; res.status === 400 && attempt < 2; attempt += 1) {
+        const chatErrText = await extractUpstreamError(res);
+        if (TRANSLATION_PARAM_ERROR.test(chatErrText)) {
+          throw new ApiError('VALIDATION_FAILED', translationModelMessage(model), { status: 400 });
+        }
+        if (withThinkingOff && /enable_thinking/i.test(chatErrText)) {
+          withThinkingOff = false;
+        } else if (
+          limitKey === 'max_completion_tokens' &&
+          /max_completion_tokens|unknown|unrecognized|unsupported/i.test(chatErrText)
+        ) {
+          limitKey = 'max_tokens';
         } else {
-          throw new ApiError('LLM_UPSTREAM_ERROR', formatUpstreamHttpError(400, errText, 'test'), {
+          throw new ApiError('LLM_UPSTREAM_ERROR', formatUpstreamHttpError(400, chatErrText, 'test'), {
             status: 502,
           });
         }
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: makeChatBody(),
+          signal: controller.signal,
+        });
       }
     }
 
     const latencyMs = Math.max(1, Date.now() - startedAt);
     if (!res.ok) {
       const detail = await extractUpstreamError(res);
+      // 厂商在 OpenAI 兼容层里没有该模型（常见于翻译/图像等原生接口专用模型）：报错原文容易误导成 Base URL 填错
+      if (res.status === 404 && /openai compatibility mode|unsupported model/i.test(detail)) {
+        throw new ApiError(
+          'VALIDATION_FAILED',
+          `${model} 不在该厂商的 OpenAI 兼容层中（上游：${detail}），这类模型通常只开放厂商原生接口，无法作为对话模型用于简历分析、模拟面试等阶段；请改用兼容层支持的通用模型（如 qwen-plus、qwen3-max、deepseek-chat）`,
+          { status: 400 },
+        );
+      }
       throw new ApiError('LLM_UPSTREAM_ERROR', formatUpstreamHttpError(res.status, detail, 'test'), {
         status: 502,
       });
     }
 
-    return { ok: true, latencyMs, endpoint, model, kind };
+    let dim: number | undefined;
+    if (kind === 'embedding') {
+      const json = (await res.json().catch(() => null)) as { data?: Array<{ embedding?: number[] }> } | null;
+      const vec = json?.data?.[0]?.embedding;
+      if (Array.isArray(vec) && vec.length > 0) dim = vec.length;
+    }
+
+    return {
+      ok: true,
+      latencyMs,
+      endpoint,
+      model,
+      kind,
+      ...(dim ? { dim } : {}),
+      ...(dimFallback ? { dimFallback: true } : {}),
+    };
   } catch (err) {
     if (err instanceof ApiError) throw err;
     const isAbort = err instanceof Error && err.name === 'AbortError';
     throw new ApiError(
       isAbort ? 'LLM_TIMEOUT' : 'LLM_UPSTREAM_ERROR',
-      isAbort ? '连接检测超时（12s）' : `连接失败：${(err as Error).message}`,
+      isAbort ? `连接检测超时（12s）[目标: ${endpoint}]` : `连接失败：${describeFetchError(err, endpoint)}`,
       { status: isAbort ? 504 : 502 },
     );
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function pickLocalModelFolder(ctx: HandlerCtx): Promise<unknown> {
+  const rawBody = (ctx.req.body && typeof ctx.req.body === 'object' ? ctx.req.body : {}) as {
+    folderName?: unknown;
+    files?: unknown;
+  };
+  const folderName = typeof rawBody.folderName === 'string' ? rawBody.folderName.trim() : '';
+  const files = Array.isArray(rawBody.files)
+    ? rawBody.files
+        .filter((f): f is { relativePath: string; size: number } =>
+          Boolean(f && typeof f === 'object' && typeof (f as { relativePath?: unknown }).relativePath === 'string'),
+        )
+        .map((f) => ({
+          relativePath: f.relativePath.replace(/\\/g, '/').replace(/^\/+/, ''),
+          size: typeof f.size === 'number' && Number.isFinite(f.size) ? f.size : -1,
+        }))
+        .slice(0, 80)
+    : undefined;
+
+  if (!ctx.services.pickLocalFolder) {
+    if (folderName) {
+      return {
+        cancelled: false,
+        path: folderName,
+        name: folderName,
+        hasModelFiles: Boolean(files && files.length > 0),
+        detectedFiles: (files ?? []).map((f) => f.relativePath).slice(0, 8),
+        resolvedOnDisk: false,
+      };
+    }
+    throw new ApiError(
+      'LLM_CONFIG_INVALID',
+      '当前运行环境不支持调用本机文件夹选择器（请在本机启动后端服务）',
+      { status: 400 },
+    );
+  }
+  return ctx.services.pickLocalFolder(folderName ? { folderName, files } : undefined);
 }

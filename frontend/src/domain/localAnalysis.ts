@@ -9,7 +9,7 @@ import {
 } from '../types';
 import { isExemplarRecallModule } from './exemplarDocs';
 import { matchJdKeywords } from './jdMatch';
-import { getModuleDef, normalizePlaceholders, PLACEHOLDER_MARK } from './resumeModules';
+import { getModuleDef, normalizePlaceholders, parseBulletItems, PLACEHOLDER_MARK } from './resumeModules';
 
 export interface LocalAnalysisInput {
   modules: ResumeModules;
@@ -72,12 +72,16 @@ export function analyzeLocally(input: LocalAnalysisInput): DiffSuggestion[] {
   const resolvedIds = new Set(previous.filter((s) => s.status !== 'pending').map((s) => s.id));
   // 同一 (条目, 字段) 已有建议时不再重复生成，避免与服务端建议或上一轮结果叠罗汉
   const covered = new Set<string>();
-  for (const s of previous) for (const p of s.fieldPatches) covered.add(`${s.itemId}:${p.fieldKey}`);
+  for (const s of previous) {
+    for (const p of s.fieldPatches) {
+      covered.add(`${s.itemId}:${p.fieldKey}:${p.bulletIndex ?? 'all'}`);
+    }
+  }
   const list: DiffSuggestion[] = [];
 
   const push = (s: DiffSuggestion) => {
     if (resolvedIds.has(s.id)) return;
-    const keys = s.fieldPatches.map((p) => `${s.itemId}:${p.fieldKey}`);
+    const keys = s.fieldPatches.map((p) => `${s.itemId}:${p.fieldKey}:${p.bulletIndex ?? 'all'}`);
     if (keys.length && keys.every((k) => covered.has(k))) return;
     for (const k of keys) covered.add(k);
     const old = previous.find((p) => p.id === s.id);
@@ -129,30 +133,39 @@ export function analyzeLocally(input: LocalAnalysisInput): DiffSuggestion[] {
         });
       }
 
-      /* 规则 B：实习/项目亮点整段无任何数字 → 补量化评测脚手架 */
+      /* 规则 B：实习/项目亮点逐条子点诊断（支持同一项目拆出多条独立亮点修改，每条只展示红绿两行） */
       if (state.moduleKey === 'project' || state.moduleKey === 'internship') {
         const highlights = entryField(modules, state.moduleKey, entry.id, 'highlights');
-        if (highlights.trim() && !/\d/.test(highlights)) {
-          const append = `检索/评测效果：${PLACEHOLDER_MARK}（建议给出评测集规模、Top-K 命中提升或耗时指标）`;
-          const suggestedValue = normalizePlaceholders(`${highlights}\n${append}`);
+        const bullets = parseBulletItems(highlights);
+        const hLabel = fieldLabel(state.moduleKey, 'highlights');
+        bullets.forEach((line, bIdx) => {
+          if (/\d|\[待补充/.test(line)) return;
+          const isGeneric = /(提升了|改善了|优化了|搭建了|尝试引入|记录单次|整理常见)/.test(line);
+          if (!isGeneric && bIdx !== bullets.length - 1) return;
+          const suggestedLine = normalizePlaceholders(
+            `${line.replace(/[。；;]+$/, '')}，在 ${PLACEHOLDER_MARK} 测试样本上验证核心指标对比并沉淀失败归因`,
+          );
           push({
-            id: `local:${entry.id}:quantify`,
+            id: `local:${entry.id}:highlights:b${bIdx}`,
             ...scaffold,
             status: 'pending',
-            originalMd: highlights,
-            suggestedMd: suggestedValue,
+            originalMd: line,
+            suggestedMd: suggestedLine,
             fieldPatches: [
               {
                 fieldKey: 'highlights',
-                fieldLabel: fieldLabel(state.moduleKey, 'highlights'),
-                originalValue: highlights,
-                suggestedValue,
+                fieldLabel: `${hLabel}${bIdx + 1}`,
+                originalValue: line,
+                suggestedValue: suggestedLine,
+                bulletIndex: bIdx,
               },
             ],
-            reasons: ['亮点描述缺少量化数据，先明确方法再补可验证结果。'],
-            riskWarnings: ['面试官会追问指标评测口径，无真实数据时请保留占位符。'],
+            reasons: [
+              `亮点${bIdx + 1} 缺少可验证的量化口径或对比基线，建议补充评测集规模与前后对比指标。`,
+            ],
+            riskWarnings: ['面试官会追问该条亮点的评测样本规模与分子/分母口径，无真实数据时请保留占位符。'],
           });
-        }
+        });
       }
 
       /* 规则 C：高风险虚词 */

@@ -46,13 +46,16 @@ export async function parseVisionOcr(ctx: HandlerCtx): Promise<unknown> {
   }
 
   const fileName = typeof body.file_name === 'string' && body.file_name.trim() ? body.file_name.trim() : 'scan.pdf';
+  const targetKind: 'resume' | 'general' = body.target_kind === 'resume' ? 'resume' : 'general';
   const opId =
-    readOpId(ctx.req.headers, body) || deterministicOpId('vision-ocr', ctx.clientId, ...storageKeys);
+    readOpId(ctx.req.headers, body) ||
+    deterministicOpId('vision-ocr', ctx.clientId, ...(targetKind === 'resume' ? ['resume', ...storageKeys] : storageKeys));
 
   const outcome = await runIdempotent(
     ctx.services.ops,
     { client_id: ctx.clientId, op_id: opId, kind: 'parse.vision_ocr' },
     async () => {
+      const visionDetail = ctx.llm.resolve('vision_ocr').visionDetail ?? 'high';
       const imageParts: ChatContentPart[] = [];
       for (const key of storageKeys) {
         const stored = await ctx.services.storage.get(ctx.clientId, key);
@@ -66,11 +69,11 @@ export async function parseVisionOcr(ctx: HandlerCtx): Promise<unknown> {
         const dataUrl = `data:${mime};base64,${bytesToBase64(stored.bytes)}`;
         imageParts.push({
           type: 'image_url',
-          image_url: { url: dataUrl, detail: 'high' },
+          image_url: { url: dataUrl, detail: visionDetail },
         });
       }
 
-      const basePrompt = buildVisionOcrPrompt(storageKeys.length);
+      const basePrompt = buildVisionOcrPrompt(storageKeys.length, targetKind);
       const userText =
         typeof basePrompt[1]?.content === 'string'
           ? `${basePrompt[1].content}（文件名：${fileName}）`
@@ -85,12 +88,13 @@ export async function parseVisionOcr(ctx: HandlerCtx): Promise<unknown> {
             content: [{ type: 'text', text: userText }, ...imageParts],
           },
         ],
-        timeoutMs: 45_000,
-        meta: { kind: 'vision_ocr', fileName, pageCount: storageKeys.length },
+        timeoutMs: 60_000,
+        meta: { kind: 'vision_ocr', targetKind, fileName, pageCount: storageKeys.length },
       });
 
       return {
         markdown: unwrapMarkdownFence(llmRes.text),
+        structured: targetKind === 'resume',
         pageCount: storageKeys.length,
         engine: llmRes.engine,
         model: llmRes.model,

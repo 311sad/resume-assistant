@@ -1,10 +1,13 @@
 import { PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   BookmarkPlus,
   Check,
+  CheckCircle2,
   ChevronRight,
+  Circle,
   Code2,
   Download,
   Eye,
@@ -14,21 +17,26 @@ import {
   GitCompare,
   GripVertical,
   Layers,
+  Loader2,
   PanelLeftClose,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
-import { DiffViewerCard } from '../components/DiffViewerCard';
+import { SuggestionHighlightGroups } from '../components/SuggestionHighlightGroups';
 import { DualModeMdEditor } from '../components/DualModeMdEditor';
+import { GlassSelect } from '../components/GlassSelect';
 import { ResumeSectionForm } from '../components/ResumeSectionForm';
 import { ResumeTemplatePreview } from '../components/ResumeTemplatePreview';
+import { pairResumeEntries } from '../domain/diff';
 import { countPlaceholders, matchJdKeywords } from '../domain/jdMatch';
 import { localStructureSignals } from '../domain/localAnalysis';
 import { CORE_MODULE_ORDER, countEntries, findEntryFields, getModuleDef, isModuleEnabled } from '../domain/resumeModules';
 import {
   AnalysisMode,
+  AnalysisProgressState,
   DiffSuggestion,
   ResumeDocument,
   ResumeModules,
@@ -72,6 +80,7 @@ interface ResumeWorkspacePageProps {
   versions: ResumeVersion[];
   activeVersionId: string;
   onSelectVersion: (id: string) => void;
+  onDeleteVersion: (id: string) => void;
   onUpdateActiveModules: (next: ResumeModules) => void;
   analysisSnapshot: VersionAnalysisSnapshot | null;
   suggestions: DiffSuggestion[];
@@ -80,6 +89,10 @@ interface ResumeWorkspacePageProps {
   onChangeUseExemplarRag: (value: boolean) => void;
   onReanalyze: () => void;
   analyzing: boolean;
+  analysisProgress?: AnalysisProgressState | null;
+  onCancelAnalysis?: () => void;
+  onRetryAnalysisStep?: (stepId: string) => void;
+  onDismissAnalysisProgress?: () => void;
   analysisNote?: string;
   onApplySuggestion: (
     suggestionId: string,
@@ -95,7 +108,7 @@ interface ResumeWorkspacePageProps {
   onChangeJdContent: (contentMd: string) => void;
   onClearJd: () => void;
   onSaveAdhocJd: () => void;
-  onOpenImportVersion: () => void;
+  onSaveAsNewVersion: () => void;
   assistantDraft?: AssistantDraft | null;
 }
 
@@ -142,6 +155,127 @@ function extractMiniPreviewData(resume: ResumeDocument) {
   return { latest, name, intent, eduText, sections, shortLabel };
 }
 
+function formatStepSec(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe < 1000) return `${Math.round(safe)}ms`;
+  return `${(safe / 1000).toFixed(1)}s`;
+}
+
+function AnalysisStepProgressPanel({
+  progress,
+  onCancel,
+  onRetryStep,
+  onDismiss,
+}: {
+  progress: AnalysisProgressState;
+  onCancel?: () => void;
+  onRetryStep?: (stepId: string) => void;
+  onDismiss?: () => void;
+}) {
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const hasRunning = progress.running || progress.steps.some((s) => s.status === 'running');
+
+  useEffect(() => {
+    if (!hasRunning) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 120);
+    return () => window.clearInterval(id);
+  }, [hasRunning]);
+
+  const total = progress.steps.length;
+  const completed = progress.steps.filter((s) => s.status === 'done' || s.status === 'error' || s.status === 'skipped').length;
+  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  return (
+    <div className={`diag-progress-card ${hasRunning ? 'is-running' : ''}`} role="status" aria-live="polite">
+      <div className="diag-progress-head">
+        <div className="toolbar-group">
+          {hasRunning ? (
+            <Loader2 size={14} className="copilot-spin diag-progress-ico-run" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 size={14} className="diag-progress-ico-done" aria-hidden="true" />
+          )}
+          <span className="diag-progress-title">
+            {hasRunning ? '诊断执行中' : progress.cancelled ? '已取消诊断' : '诊断完成'}
+          </span>
+          <span className="diag-progress-count">
+            {completed} / {total}
+          </span>
+        </div>
+        {hasRunning && onCancel ? (
+          <button type="button" className="btn btn-compact btn-ghost" onClick={onCancel}>
+            <X size={12} aria-hidden="true" />
+            <span>取消</span>
+          </button>
+        ) : !hasRunning && onDismiss ? (
+          <button type="button" className="btn btn-compact btn-ghost" onClick={onDismiss}>
+            <X size={12} aria-hidden="true" />
+            <span>收起</span>
+          </button>
+        ) : null}
+      </div>
+
+      <div className="diag-progress-bar" aria-hidden="true">
+        <div className="diag-progress-bar-fill" style={{ width: `${pct}%` }} />
+      </div>
+
+      {progress.pendingVectorsNotice ? (
+        <div className="diag-progress-warn">{progress.pendingVectorsNotice}</div>
+      ) : null}
+
+      <div className="diag-step-list">
+        {progress.steps.map((step) => {
+          const elapsed =
+            step.status === 'running' && step.startedAt
+              ? Math.max(0, nowTick - step.startedAt)
+              : step.durationMs;
+          const canRetry =
+            step.status === 'error' && (step.kind === 'global' || step.kind === 'section') && Boolean(onRetryStep);
+          return (
+            <div key={step.id} className={`diag-step-row is-${step.status}`}>
+              <span className="diag-step-left">
+                <span className={`diag-step-ico is-${step.status}`} aria-hidden="true">
+                  {step.status === 'running' ? (
+                    <Loader2 size={12} className="copilot-spin" />
+                  ) : step.status === 'done' ? (
+                    <CheckCircle2 size={12} />
+                  ) : step.status === 'error' ? (
+                    <AlertCircle size={12} />
+                  ) : (
+                    <Circle size={11} />
+                  )}
+                </span>
+                <span className="diag-step-label">{step.label}</span>
+              </span>
+              <span className="diag-step-right">
+                {step.detail ? (
+                  <span className="diag-step-detail" title={step.detail}>
+                    {step.detail}
+                  </span>
+                ) : null}
+                {typeof elapsed === 'number' ? (
+                  <span className="diag-step-ms">{formatStepSec(elapsed)}</span>
+                ) : null}
+                {canRetry ? (
+                  <button
+                    type="button"
+                    className="diag-step-retry"
+                    onClick={() => onRetryStep?.(step.id)}
+                    title="单独重试此步骤"
+                  >
+                    <RotateCcw size={11} aria-hidden="true" />
+                    <span>重试</span>
+                  </button>
+                ) : null}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function ResumeWorkspacePage({
   persona,
   resumes,
@@ -154,6 +288,7 @@ export function ResumeWorkspacePage({
   versions,
   activeVersionId,
   onSelectVersion,
+  onDeleteVersion,
   onUpdateActiveModules,
   analysisSnapshot,
   suggestions,
@@ -162,6 +297,10 @@ export function ResumeWorkspacePage({
   onChangeUseExemplarRag,
   onReanalyze,
   analyzing,
+  analysisProgress,
+  onCancelAnalysis,
+  onRetryAnalysisStep,
+  onDismissAnalysisProgress,
   analysisNote,
   onApplySuggestion,
   onRejectSuggestion,
@@ -173,12 +312,11 @@ export function ResumeWorkspacePage({
   onChangeJdContent,
   onClearJd,
   onSaveAdhocJd,
-  onOpenImportVersion,
+  onSaveAsNewVersion,
   assistantDraft,
 }: ResumeWorkspacePageProps) {
   /* ---------------- 左侧三层同心圆弧星球轮盘 + 悬停长方形预览卡状态 ---------------- */
   const [dockHover, setDockHover] = useState(false);
-  const [dockPinned, setDockPinned] = useState(false);
   const [editingResumeId, setEditingResumeId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
@@ -189,12 +327,13 @@ export function ResumeWorkspacePage({
   const [wheelFocusIdx, setWheelFocusIdx] = useState<number>(() =>
     totalOrbitNodes <= 5 ? (totalOrbitNodes - 1) / 2 : 0,
   );
+  const dockRef = useRef<HTMLElement>(null);
   const orbitStageRef = useRef<HTMLDivElement>(null);
   const dockLeaveTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const plusCloseTimerRef = useRef<number | null>(null);
   const snapTimerRef = useRef<number | null>(null);
-  const dockOpen = dockHover || dockPinned || editingResumeId !== null;
+  const dockOpen = dockHover;
 
   const ORBIT_STAGE_H = 420;
   const ORBIT_CENTER_Y = ORBIT_STAGE_H / 2;
@@ -228,11 +367,32 @@ export function ResumeWorkspacePage({
   const handleDockMouseLeave = () => {
     clearDockLeaveTimer();
     dockLeaveTimerRef.current = window.setTimeout(() => {
+      dockLeaveTimerRef.current = null;
       setDockHover(false);
       setIsPlusMode(false);
-      if (editingResumeId === null) setHoveredNodeId(null);
+      setHoveredNodeId(null);
+      setEditingResumeId(null);
     }, 150);
   };
+
+  // 兜底监听：当鼠标移出简历库交互节点（包括预览浮层卸载或弹窗打开场景）时，确保自动收起
+  useEffect(() => {
+    if (!dockOpen) return;
+    const onWindowPointerMove = (e: PointerEvent) => {
+      const dockEl = dockRef.current;
+      if (!dockEl) return;
+      const target = e.target as Node | null;
+      if (target && dockEl.contains(target)) {
+        clearDockLeaveTimer();
+      } else if (dockLeaveTimerRef.current === null) {
+        handleDockMouseLeave();
+      }
+    };
+    window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onWindowPointerMove);
+    };
+  }, [dockOpen]);
 
   const clearHoverTimer = () => {
     if (hoverCloseTimerRef.current !== null) {
@@ -369,6 +529,7 @@ export function ResumeWorkspacePage({
 
   /* ---------------- 模块内部状态与三栏靶向联动状态 ---------------- */
   const [previewMode, setPreviewMode] = useState<'rich' | 'md'>('rich');
+  const [previewPages, setPreviewPages] = useState(1);
   const [compareMode, setCompareMode] = useState(false);
   const [baselineId, setBaselineId] = useState(versions[0]?.id ?? '');
   const [jdExpanded, setJdExpanded] = useState(true);
@@ -401,14 +562,54 @@ export function ResumeWorkspacePage({
     }
   };
 
-  useEffect(() => {
-    setBaselineId(versions[0]?.id ?? '');
-    if (versions.length < 2) setCompareMode(false);
-  }, [activeResume.id, versions]);
-
   const activeVersion = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
   const modules = activeVersion?.modules;
-  const baseline = versions.find((v) => v.id === baselineId) ?? versions[0];
+
+  // 默认基准为当前版本的上一版；若当前已是首版则回退到下一版，避免自己对比自己
+  const defaultBaselineId = useMemo(() => {
+    if (versions.length < 2) return '';
+    const idx = versions.findIndex((v) => v.id === activeVersion?.id);
+    if (idx > 0) return versions[idx - 1].id;
+    return versions.find((v) => v.id !== activeVersion?.id)?.id ?? '';
+  }, [versions, activeVersion?.id]);
+
+  useEffect(() => {
+    if (versions.length < 2) {
+      setCompareMode(false);
+      setBaselineId('');
+      return;
+    }
+    setBaselineId((prev) => {
+      if (prev && prev !== activeVersion?.id && versions.some((v) => v.id === prev)) {
+        return prev;
+      }
+      return defaultBaselineId;
+    });
+  }, [activeResume.id, activeVersion?.id, versions.length, defaultBaselineId]);
+
+  const baselineOptions = useMemo(
+    () => versions.filter((v) => v.id !== activeVersion?.id),
+    [versions, activeVersion?.id],
+  );
+  const baseline =
+    baselineOptions.find((v) => v.id === baselineId) ??
+    baselineOptions[baselineOptions.length - 1] ??
+    null;
+
+  const compareDiffCount = useMemo(() => {
+    if (!compareMode || !modules || !baseline?.modules) return 0;
+    const baseMap = new Map(baseline.modules.modules.map((m) => [m.moduleKey, m]));
+    const currMap = new Map(modules.modules.map((m) => [m.moduleKey, m]));
+    const keys = new Set([...baseMap.keys(), ...currMap.keys()]);
+    let changes = 0;
+    for (const key of keys) {
+      const cEntries = (currMap.get(key)?.enabled ? currMap.get(key)?.entries : []) ?? [];
+      const bEntries = (baseMap.get(key)?.enabled ? baseMap.get(key)?.entries : []) ?? [];
+      const pairs = pairResumeEntries(key, cEntries, bEntries, true);
+      changes += pairs.filter((p) => p.status !== 'same').length;
+    }
+    return changes;
+  }, [compareMode, modules, baseline?.modules]);
   const hasJd = analysisMode === 'jd_targeted' && activeJd !== null;
 
   const pending = suggestions.filter((s) => s.status === 'pending');
@@ -422,8 +623,10 @@ export function ResumeWorkspacePage({
   );
 
   const structureScore = useMemo(() => {
-    const enabledCore = CORE_MODULE_ORDER.filter((k) => isModuleEnabled(modules, k)).length;
-    return Math.max(40, Math.round((enabledCore / CORE_MODULE_ORDER.length) * 100) - signals.length * 4);
+    // 附加信息 / 自我评价 属于按需补充项，不计入完整性分母
+    const scoredCore = CORE_MODULE_ORDER.filter((k) => k !== 'extras' && k !== 'summary');
+    const enabledCore = scoredCore.filter((k) => isModuleEnabled(modules, k)).length;
+    return Math.max(40, Math.round((enabledCore / scoredCore.length) * 100) - signals.length * 4);
   }, [modules, signals]);
 
   const macroSummary = useMemo(() => {
@@ -568,19 +771,19 @@ export function ResumeWorkspacePage({
     if (paneId === 'preview') {
       return (
         <div className="toolbar-group">
-          <select
-            className="select select-compact"
+          <GlassSelect
+            compact
             style={{ width: 112 }}
-            aria-label="切换简历版本"
-            value={activeVersion?.id}
-            onChange={(e) => onSelectVersion(e.target.value)}
-          >
-            {versions.map((ver, idx) => (
-              <option key={ver.id} value={ver.id}>
-                v{ver.versionNo} {idx === versions.length - 1 ? '当前' : '历史'}
-              </option>
-            ))}
-          </select>
+            ariaLabel="切换简历版本"
+            value={activeVersion?.id ?? ''}
+            onChange={onSelectVersion}
+            onDeleteOption={onDeleteVersion}
+            canDeleteOption={() => versions.length > 1}
+            options={versions.map((ver, idx) => ({
+              value: ver.id,
+              label: `v${ver.versionNo} ${idx === versions.length - 1 ? '当前' : '历史'}`,
+            }))}
+          />
 
           <button
             type="button"
@@ -593,43 +796,56 @@ export function ResumeWorkspacePage({
           </button>
 
           {!compareMode ? (
-            <button
-              type="button"
-              className="btn btn-compact btn-ghost"
-              onClick={() => setPreviewMode((m) => (m === 'rich' ? 'md' : 'rich'))}
-              title={previewMode === 'rich' ? '切换为 Markdown 源码' : '切换为富文本模板'}
-            >
+            <>
               {previewMode === 'rich' ? (
-                <>
-                  <Code2 size={13} aria-hidden="true" />
-                  <span>MD</span>
-                </>
-              ) : (
-                <>
-                  <Eye size={13} aria-hidden="true" />
-                  <span>富文本</span>
-                </>
-              )}
-            </button>
+                <span
+                  className={previewPages > 1 ? 'chip chip-warn' : 'meta-mono'}
+                  title="按 A4 比例预估页数"
+                >
+                  {previewPages} 页
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-compact btn-ghost"
+                onClick={() => setPreviewMode((m) => (m === 'rich' ? 'md' : 'rich'))}
+                title={previewMode === 'rich' ? '切换为 Markdown 源码' : '切换为富文本模板'}
+              >
+                {previewMode === 'rich' ? (
+                  <>
+                    <Code2 size={13} aria-hidden="true" />
+                    <span>MD</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye size={13} aria-hidden="true" />
+                    <span>富文本</span>
+                  </>
+                )}
+              </button>
+            </>
           ) : (
-            <select
-              className="select select-compact"
+            <GlassSelect
+              compact
               style={{ width: 116 }}
-              aria-label="选择对比基准版本"
-              value={baseline?.id}
-              onChange={(e) => setBaselineId(e.target.value)}
-            >
-              {versions.map((ver) => (
-                <option key={ver.id} value={ver.id}>
-                  基准 v{ver.versionNo}
-                </option>
-              ))}
-            </select>
+              ariaLabel="选择对比基准版本"
+              value={baseline?.id ?? ''}
+              onChange={setBaselineId}
+              options={baselineOptions.map((ver) => ({
+                value: ver.id,
+                label: `基准 v${ver.versionNo}`,
+              }))}
+            />
           )}
 
-          <button type="button" className="btn btn-compact btn-ghost" onClick={onOpenImportVersion} title="导入为当前简历的新版本">
-            <FileUp size={13} aria-hidden="true" />
-            <span>新版本</span>
+          <button
+            type="button"
+            className="btn btn-compact btn-ghost"
+            onClick={onSaveAsNewVersion}
+            title="将当前正在编辑的内容保存为一个新版本"
+          >
+            <BookmarkPlus size={13} aria-hidden="true" />
+            <span>保存为新版本</span>
           </button>
 
           <button
@@ -639,7 +855,7 @@ export function ResumeWorkspacePage({
             onClick={() => {
               if (!activeVersion) return;
               const notice =
-                '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 OfferSpec AI 辅助优化，请核对事实与真实数据后使用。\n';
+                '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
               const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
                 type: 'text/markdown;charset=utf-8',
               });
@@ -702,14 +918,16 @@ export function ResumeWorkspacePage({
 
     if (paneId === 'preview') {
       return (
-        <div key={`prev-${activeResume.id}-${activeVersion?.id}-${previewMode}-${compareMode}`} className="pane-scroll module-swap-animate">
+        <div key={`prev-${activeResume.id}-${previewMode}`} className="pane-scroll">
           {compareMode ? (
             <div className="diff-list">
               <div className="list-head">
                 <span className="list-head-title">
-                  模板对比（v{baseline?.versionNo} → v{activeVersion?.versionNo}）
+                  v{baseline?.versionNo} → v{activeVersion?.versionNo}
                 </span>
-                <span className="meta-mono">{activeVersion?.changeSummary}</span>
+                <span className={compareDiffCount > 0 ? 'chip' : 'meta-mono'}>
+                  {compareDiffCount > 0 ? `${compareDiffCount} 处变更` : '两版内容一致'}
+                </span>
               </div>
               <ResumeTemplatePreview
                 modules={modules}
@@ -723,6 +941,7 @@ export function ResumeWorkspacePage({
               modules={modules}
               highlightedItemId={linkedItemId}
               flashedItemId={flashedItemId}
+              onPageCountChange={setPreviewPages}
             />
           ) : (
             <DualModeMdEditor
@@ -884,6 +1103,15 @@ export function ResumeWorkspacePage({
         </div>
 
         {/* 阶段二：分块精细修改建议 */}
+        {analysisProgress ? (
+          <AnalysisStepProgressPanel
+            progress={analysisProgress}
+            onCancel={onCancelAnalysis}
+            onRetryStep={onRetryAnalysisStep}
+            onDismiss={onDismissAnalysisProgress}
+          />
+        ) : null}
+
         <div className="list-head">
           <span className="list-head-title">分块修改建议</span>
           {modeDiffersFromSnapshot ? (
@@ -896,31 +1124,29 @@ export function ResumeWorkspacePage({
         {analysisNote ? <p className="pane-note">{analysisNote}</p> : null}
 
         {suggestions.length === 0 ? (
-          <div className="empty-state">
-            <p>
-              {activeResume.title}（v{activeVersion?.versionNo}）暂无可展示的修改建议。
-            </p>
-            <button type="button" className="btn btn-primary" onClick={handleReanalyzeWithScan} disabled={analyzing}>
-              <span>{analyzing ? '分析中…' : '开始诊断'}</span>
-            </button>
-          </div>
+          analysisProgress?.running ? null : (
+            <div className="empty-state">
+              <p>
+                {activeResume.title}（v{activeVersion?.versionNo}）暂无可展示的修改建议。
+              </p>
+              <button type="button" className="btn btn-primary" onClick={handleReanalyzeWithScan} disabled={analyzing}>
+                <span>{analyzing ? '分析中…' : '开始诊断'}</span>
+              </button>
+            </div>
+          )
         ) : (
-          <div className="diff-list">
-            {suggestions.map((item) => (
-              <DiffViewerCard
-                key={`${item.id}@${activeResume.id}@${activeVersion?.id}`}
-                suggestion={item}
-                useExemplarRag={useExemplarRag}
-                currentValues={modules ? findEntryFields(modules, item.itemId) : undefined}
-                onHoverTarget={setLinkedItemId}
-                onAccept={(id) => handleApplySuggestionWithFlash(id, 'accepted')}
-                onEdit={(id, values) => handleApplySuggestionWithFlash(id, 'edited', values)}
-                onReject={onRejectSuggestion}
-                assistantDraft={assistantDraft?.suggestionId === item.id ? assistantDraft.text : undefined}
-                draftFieldKey={assistantDraft?.suggestionId === item.id ? assistantDraft.fieldKey : undefined}
-              />
-            ))}
-          </div>
+          <SuggestionHighlightGroups
+            suggestions={suggestions}
+            moduleOrder={(modules?.modules ?? []).map((m) => m.moduleKey)}
+            useExemplarRag={useExemplarRag}
+            cardKeyPrefix={`${activeResume.id}@${activeVersion?.id}`}
+            currentValuesFor={(itemId) => (modules ? findEntryFields(modules, itemId) : undefined)}
+            onAccept={(id) => handleApplySuggestionWithFlash(id, 'accepted')}
+            onEdit={(id, values) => handleApplySuggestionWithFlash(id, 'edited', values)}
+            onReject={onRejectSuggestion}
+            onHoverTarget={setLinkedItemId}
+            assistantDraft={assistantDraft ?? null}
+          />
         )}
       </div>
     );
@@ -954,10 +1180,14 @@ export function ResumeWorkspacePage({
   const satCreateY = Math.round(ORBIT_CENTER_Y - SAT_R * Math.sin(satRad));
   const satImportY = Math.round(ORBIT_CENTER_Y + SAT_R * Math.sin(satRad));
 
+  const resumeGlowTier =
+    resumes.length >= 4 ? 'is-glow-high' : resumes.length >= 2 ? 'is-glow-mid' : 'is-glow-low';
+
   return (
     <div className="workspace-canvas-host view-animate">
       {/* 左侧三层同心圆轨抽屉：第一圈半圆 +、第二圈悬停弹出的新建/导入圆、第三圈简历圆 */}
       <aside
+        ref={dockRef}
         className={`resume-arc-dock ${dockOpen ? 'is-open' : ''}`}
         aria-label="多简历切换抽屉"
         onMouseEnter={handleDockMouseEnter}
@@ -965,10 +1195,10 @@ export function ResumeWorkspacePage({
       >
         <button
           type="button"
-          className="arc-dock-trigger"
+          className={`arc-dock-trigger ${resumeGlowTier}`}
           aria-label="展开多简历抽屉"
           aria-expanded={dockOpen}
-          onClick={() => setDockPinned((v) => !v)}
+          onClick={handleDockMouseEnter}
         >
           <Layers size={15} aria-hidden="true" />
           <span className="arc-trigger-count">{resumes.length}</span>
@@ -1228,7 +1458,41 @@ export function ResumeWorkspacePage({
         </div>
       </aside>
 
-      {/* 三模块磁吸平铺画布 */}
+      {/* 空简历库极简引导画布 vs 三模块磁吸平铺画布 */}
+      {resumes.length === 0 ? (
+        <div className="resume-empty-stage" role="region" aria-label="空简历引导">
+          <div className="resume-empty-emblem" aria-hidden="true">
+            <svg viewBox="0 0 128 128" fill="none" width="112" height="112">
+              <defs>
+                <linearGradient id="re-card" x1="28" y1="18" x2="100" y2="110" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#2c3045" stopOpacity="0.92" />
+                  <stop offset="100%" stopColor="#161824" stopOpacity="0.96" />
+                </linearGradient>
+                <linearGradient id="re-ring" x1="16" y1="20" x2="112" y2="108" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#b8c0ff" stopOpacity="0.5" />
+                  <stop offset="100%" stopColor="#7580de" stopOpacity="0.12" />
+                </linearGradient>
+                <radialGradient id="re-glow" cx="64" cy="64" r="52" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#9fa8f8" stopOpacity="0.16" />
+                  <stop offset="100%" stopColor="#9fa8f8" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              <circle cx="64" cy="64" r="54" fill="url(#re-glow)" />
+              <circle cx="64" cy="64" r="50" stroke="url(#re-ring)" strokeWidth="1.25" strokeDasharray="5 5" />
+              <rect x="42" y="20" width="52" height="68" rx="9" fill="#1e2130" stroke="#ffffff" strokeOpacity="0.08" strokeWidth="1.2" transform="rotate(6 68 54)" />
+              <rect x="34" y="26" width="56" height="72" rx="10" fill="url(#re-card)" stroke="#ffffff" strokeOpacity="0.16" strokeWidth="1.3" />
+              <rect x="44" y="40" width="24" height="4.5" rx="2.25" fill="#9fa8f8" fillOpacity="0.88" />
+              <rect x="44" y="51" width="36" height="3" rx="1.5" fill="#cfd6ea" fillOpacity="0.42" />
+              <rect x="44" y="59" width="30" height="3" rx="1.5" fill="#cfd6ea" fillOpacity="0.3" />
+              <rect x="44" y="67" width="34" height="3" rx="1.5" fill="#cfd6ea" fillOpacity="0.24" />
+              <rect x="44" y="75" width="22" height="3" rx="1.5" fill="#cfd6ea" fillOpacity="0.18" />
+              <circle cx="88" cy="86" r="13" fill="#161824" stroke="#f3bd82" strokeOpacity="0.55" strokeWidth="1.4" />
+              <path d="M88 80.5V91.5M82.5 86H93.5" stroke="#f3bd82" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </div>
+          <h2 className="resume-empty-title">点击左侧简历库以导入或新建简历</h2>
+        </div>
+      ) : (
       <div
         ref={canvasRef}
         className={`tiled-canvas ${isResizing ? 'is-resizing' : ''}`}
@@ -1398,6 +1662,7 @@ export function ResumeWorkspacePage({
           );
         })}
       </div>
+      )}
     </div>
   );
 }

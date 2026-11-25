@@ -268,10 +268,23 @@ export function orderedEnabledStates(modules: ResumeModules): ResumeModuleState[
     .filter((m): m is ResumeModuleState => Boolean(m));
 }
 
+/** 视觉 OCR 常把原文的项目符号（●、⚪、▪ 等）当正文转写，统一剥掉，只保留一层 Markdown 圆点 */
+const LEADING_BULLET_GLYPHS = /^[\s\uFE0F]*[-*•·●○◉◦▪▫‣∙⚪⚫🔹🔸🔵▶▸►→✓✔]+[\s\uFE0F]*/;
+
+export function stripLeadingBullet(raw: string): string {
+  let out = (raw ?? '').trim();
+  for (let i = 0; i < 4; i += 1) {
+    const next = out.replace(LEADING_BULLET_GLYPHS, '');
+    if (next === out) break;
+    out = next;
+  }
+  return out.trim();
+}
+
 function bulletLines(value: string): string[] {
   return value
     .split('\n')
-    .map((l) => l.replace(/^[-•*]\s*/, '').trim())
+    .map((l) => stripLeadingBullet(l))
     .filter(Boolean);
 }
 
@@ -358,8 +371,8 @@ export function renderResumeContentMd(modules: ResumeModules): string {
       if (state.moduleKey === 'summary') {
         lines.push(content);
       } else {
-        for (const l of content.split('\n').map((x) => x.trim()).filter(Boolean)) {
-          lines.push(l.startsWith('-') ? l : `- ${l}`);
+        for (const l of content.split('\n').map((x) => stripLeadingBullet(x)).filter(Boolean)) {
+          lines.push(`- ${l}`);
         }
       }
     }
@@ -451,7 +464,7 @@ export function normalizeSections(input: unknown): NormalizeResult {
   });
 
   for (const key of CORE_MODULE_ORDER) {
-    if (!seenKeys.has(key)) modules.push({ moduleKey: key, enabled: true, entries: [] });
+    if (!seenKeys.has(key)) modules.push({ moduleKey: key, enabled: key === 'basic_info', entries: [] });
   }
 
   const schemaVersion =

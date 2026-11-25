@@ -1,13 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Copy,
-  Download,
   Fingerprint,
-  RotateCcw,
-  SlidersHorizontal,
+  KeyRound,
   User,
 } from 'lucide-react';
-import { AppRunMode, CareerStage, NavTab, UserPersona } from '../types';
+import { CareerStage, NavTab, UserPersona } from '../types';
+import { WorkspaceDataMode } from '../stores/workspace';
 
 interface TopBarProps {
   activeTab: NavTab;
@@ -18,8 +16,14 @@ interface TopBarProps {
   clientId: string;
   onResetClientId: () => void;
   onExportWorkspace: () => void;
+  /** 清除当前「使用」模式的本地缓存（模型配置与 API Key 保留） */
+  onResetWorkspaceData: () => void;
+  /** 把「示例」模式重置回内置快照 */
+  onResetDemoData: () => void;
   onOpenModelConfig: () => void;
-  runMode: AppRunMode;
+  /** 数据面：demo 展示内置示例记录，usage 展示本机真实记录 */
+  dataMode: WorkspaceDataMode;
+  onToggleDataMode: () => void;
 }
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
@@ -32,8 +36,6 @@ const NAV_ITEMS: { id: NavTab; label: string }[] = [
 
 const STAGES: CareerStage[] = ['日常实习', '暑期实习', '校招正式批'];
 
-type OpenMenu = 'persona' | 'workspace' | null;
-
 export function TopBar({
   activeTab,
   onSelectTab,
@@ -43,10 +45,13 @@ export function TopBar({
   clientId,
   onResetClientId,
   onExportWorkspace,
+  onResetWorkspaceData,
+  onResetDemoData,
   onOpenModelConfig,
-  runMode,
+  dataMode,
+  onToggleDataMode,
 }: TopBarProps) {
-  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [copyNotice, setCopyNotice] = useState('');
   const menusRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
@@ -68,14 +73,14 @@ export function TopBar({
   }, [activeTab, mistakeCount]);
 
   useEffect(() => {
-    if (!openMenu) return;
+    if (!panelOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (menusRef.current && !menusRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
+        setPanelOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
+      if (e.key === 'Escape') setPanelOpen(false);
     };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -83,12 +88,7 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [openMenu]);
-
-  const toggleMenu = (target: Exclude<OpenMenu, null>) => {
-    setCopyNotice('');
-    setOpenMenu((prev) => (prev === target ? null : target));
-  };
+  }, [panelOpen]);
 
   const copyClientId = async () => {
     try {
@@ -99,17 +99,56 @@ export function TopBar({
     }
   };
 
+  const isUsageData = dataMode === 'usage';
+
   return (
     <header className="topbar">
       <div className="topbar-left">
         <button
           type="button"
           className="brand-btn"
-          aria-label="OfferSpec 首页"
+          aria-label="Vernier 首页"
           onClick={() => onSelectTab('resume')}
         >
-          <span className="brand-mark" aria-hidden="true" />
-          <span className="brand-name">OfferSpec</span>
+          <span className="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" fill="none" width="24" height="24">
+              <defs>
+                <linearGradient id="vn-ring-outer" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#c4cbff" />
+                  <stop offset="55%" stopColor="#9fa8f8" />
+                  <stop offset="100%" stopColor="#6c76d8" />
+                </linearGradient>
+                <linearGradient id="vn-ring-mid" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#d8dff2" stopOpacity="0.72" />
+                  <stop offset="100%" stopColor="#818ca6" stopOpacity="0.38" />
+                </linearGradient>
+                <linearGradient id="vn-needle-light" x1="32" y1="4" x2="32" y2="60" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#ffffff" />
+                  <stop offset="50%" stopColor="#dce3f7" />
+                  <stop offset="100%" stopColor="#ffffff" />
+                </linearGradient>
+                <radialGradient id="vn-core-glow" cx="32" cy="32" r="10" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#f5c48c" stopOpacity="0.9" />
+                  <stop offset="50%" stopColor="#f3bd82" stopOpacity="0.28" />
+                  <stop offset="100%" stopColor="#f3bd82" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              <path d="M 38.34 8.34 A 24.5 24.5 0 0 1 38.34 55.66" stroke="url(#vn-ring-outer)" strokeWidth="3.5" />
+              <path d="M 25.66 55.66 A 24.5 24.5 0 0 1 25.66 8.34" stroke="url(#vn-ring-outer)" strokeWidth="3.5" />
+              <path d="M 37.99 15.56 A 17.5 17.5 0 0 1 37.99 48.44" stroke="url(#vn-ring-mid)" strokeWidth="2.8" />
+              <path d="M 26.01 48.44 A 17.5 17.5 0 0 1 26.01 15.56" stroke="url(#vn-ring-mid)" strokeWidth="2.8" />
+              <path d="M 37.25 22.91 A 10.5 10.5 0 0 1 37.25 41.09" stroke="#cfd7ec" strokeOpacity="0.72" strokeWidth="2.3" />
+              <path d="M 26.75 41.09 A 10.5 10.5 0 0 1 26.75 22.91" stroke="#cfd7ec" strokeOpacity="0.72" strokeWidth="2.3" />
+              <path d="M 32 4 L 28.6 25.2 L 32 27.6 Z" fill="url(#vn-needle-light)" />
+              <path d="M 32 4 L 35.4 25.2 L 32 27.6 Z" fill="#828da8" />
+              <path d="M 32 60 L 28.6 38.8 L 32 36.4 Z" fill="url(#vn-needle-light)" />
+              <path d="M 32 60 L 35.4 38.8 L 32 36.4 Z" fill="#828da8" />
+              <circle cx="32" cy="32" r="9.5" fill="url(#vn-core-glow)" />
+              <circle cx="32" cy="32" r="3.6" fill="#f5c48c" />
+              <circle cx="31.2" cy="31.1" r="1.2" fill="#fff5e6" fillOpacity="0.85" />
+            </svg>
+          </span>
+          <span className="brand-name">Vernier</span>
         </button>
       </div>
 
@@ -148,14 +187,21 @@ export function TopBar({
           <button
             type="button"
             className="persona-pill"
-            onClick={() => toggleMenu('persona')}
-            aria-expanded={openMenu === 'persona'}
+            onClick={() => {
+              setCopyNotice('');
+              setPanelOpen((prev) => !prev);
+            }}
+            aria-expanded={panelOpen}
           >
             <User size={16} aria-hidden="true" />
             {persona.configured ? (
               <>
-                <span className="persona-role-text">{persona.targetRole}</span>
-                <span className="sep">/</span>
+                {persona.targetRole.trim() ? (
+                  <>
+                    <span className="persona-role-text">{persona.targetRole}</span>
+                    <span className="sep">/</span>
+                  </>
+                ) : null}
                 <span>{persona.stage}</span>
               </>
             ) : (
@@ -163,8 +209,8 @@ export function TopBar({
             )}
           </button>
 
-          {openMenu === 'persona' ? (
-            <div className="popover-panel" role="dialog" aria-label="用户画像配置">
+          {panelOpen ? (
+            <div className="popover-panel" role="dialog" aria-label="用户画像与工作区">
               <div className="list-head" style={{ marginBottom: 0 }}>
                 <span className="list-head-title">求职画像</span>
                 <button
@@ -173,11 +219,11 @@ export function TopBar({
                   onClick={() => {
                     onUpdatePersona({
                       configured: false,
-                      targetRole: 'AI Agent 开发',
+                      targetRole: '',
                       stage: '日常实习',
                       backgroundNote: '',
                     });
-                    setOpenMenu(null);
+                    setPanelOpen(false);
                   }}
                 >
                   重置
@@ -192,6 +238,7 @@ export function TopBar({
                   id="persona-role"
                   className="input"
                   value={persona.targetRole}
+                  placeholder="如：AI Agent 开发 / 后端研发"
                   onChange={(e) =>
                     onUpdatePersona({
                       ...persona,
@@ -243,8 +290,8 @@ export function TopBar({
                 />
               </div>
 
-              <div className="action-row" style={{ justifyContent: 'flex-end' }}>
-                <button type="button" className="btn btn-primary" onClick={() => setOpenMenu(null)}>
+              <div className="panel-foot" style={{ justifyContent: 'flex-end' }}>
+                <button type="button" className="btn btn-primary" onClick={() => setPanelOpen(false)}>
                   完成
                 </button>
               </div>
@@ -252,70 +299,27 @@ export function TopBar({
           ) : null}
         </div>
 
-        <div className="persona-wrap">
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon-only"
-            onClick={() => toggleMenu('workspace')}
-            aria-expanded={openMenu === 'workspace'}
-            aria-label="工作区数据与身份"
-            title="工作区数据"
-          >
-            <Fingerprint size={17} aria-hidden="true" />
-          </button>
-
-          {openMenu === 'workspace' ? (
-            <div className="popover-panel" role="dialog" aria-label="工作区数据">
-              <div className="list-head" style={{ marginBottom: 0 }}>
-                <span className="list-head-title">工作区</span>
-                <button type="button" className="btn btn-ghost" onClick={() => setOpenMenu(null)}>
-                  关闭
-                </button>
-              </div>
-
-              <div className="kv-line">
-                <span className="kv-key">工作区 ID</span>
-                <span className="meta-mono" style={{ wordBreak: 'break-all' }}>
-                  {clientId}
-                </span>
-              </div>
-
-              {copyNotice ? <div className="meta-mono">{copyNotice}</div> : null}
-
-              <div className="action-row" style={{ justifyContent: 'flex-end' }}>
-                <button type="button" className="btn" onClick={copyClientId}>
-                  <Copy size={14} aria-hidden="true" />
-                  <span>复制 ID</span>
-                </button>
-                <button type="button" className="btn" onClick={onExportWorkspace}>
-                  <Download size={14} aria-hidden="true" />
-                  <span>导出数据</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => {
-                    onResetClientId();
-                    setCopyNotice('已换发新 ID');
-                  }}
-                >
-                  <RotateCcw size={14} aria-hidden="true" />
-                  <span>重置</span>
-                </button>
-              </div>
-            </div>
-          ) : null}
-        </div>
+        {/* 数据面开关：全指纹亮起=我的真实记录，暗态=内置示例记录 */}
+        <button
+          type="button"
+          className={`btn btn-ghost btn-icon-only fingerprint-btn ${isUsageData ? 'is-active' : 'is-demo'}`}
+          onClick={onToggleDataMode}
+          aria-pressed={isUsageData}
+          aria-label={isUsageData ? '切到示例记录' : '切到我的使用记录'}
+          title={isUsageData ? '使用模式 · 点击切回示例记录' : '示例模式 · 点击切到我的使用记录'}
+        >
+          <Fingerprint size={17} aria-hidden="true" />
+        </button>
 
         <button
           type="button"
-          className={`btn btn-ghost mode-status-btn ${runMode === 'usage' ? 'is-usage' : 'is-demo'}`}
+          className="btn btn-ghost"
           onClick={onOpenModelConfig}
-          title={runMode === 'usage' ? '当前为使用模式（点击配置模型）' : '当前为展示模式（配置模型 API 后切入使用模式）'}
+          aria-label="模型配置"
+          title="配置模型与 API Key"
         >
-          <span className="mode-status-dot" aria-hidden="true" />
-          <SlidersHorizontal size={15} aria-hidden="true" />
-          <span className="topbar-btn-label">{runMode === 'usage' ? '使用模式' : '展示模式'}</span>
+          <KeyRound size={16} aria-hidden="true" />
+          <span className="topbar-btn-label">模型配置</span>
         </button>
       </div>
     </header>

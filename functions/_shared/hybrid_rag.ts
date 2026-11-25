@@ -215,6 +215,8 @@ export interface HybridSearchInput {
   /** 查询向量；为空或维度与库内记录不一致时退化为纯 BM25 */
   queryEmbedding?: number[] | null;
   topK?: number;
+  /** 可选：每路（BM25 / 向量）参与 RRF 融合前的候选截断数（例如各召回 5 条再 RRF 取 3 条） */
+  perChannelTopK?: number;
 }
 
 export function searchHybrid(input: HybridSearchInput): HybridSearchResult {
@@ -243,19 +245,25 @@ export function searchHybrid(input: HybridSearchInput): HybridSearchResult {
   }
 
   const index = getIndex(input.corpusKey, scanned);
-  const bm25 = scoreBm25(index, queryTerms)
+  const perChannelLimit =
+    typeof input.perChannelTopK === 'number' && input.perChannelTopK > 0
+      ? Math.max(1, Math.round(input.perChannelTopK))
+      : undefined;
+  const bm25All = scoreBm25(index, queryTerms)
     .filter((s) => s.score > 0)
     .sort((a, b) => b.score - a.score);
+  const bm25 = perChannelLimit ? bm25All.slice(0, perChannelLimit) : bm25All;
 
   const useVector = Array.isArray(input.queryEmbedding) && (input.queryEmbedding?.length ?? 0) > 0;
   let vecRanked: { doc: HybridDoc; score: number }[] = [];
   if (useVector) {
     const qv = input.queryEmbedding as number[];
-    vecRanked = scanned
+    const vecAll = scanned
       .filter((doc) => Array.isArray(doc.embedding) && (doc.embedding as number[]).length === qv.length)
       .map((doc) => ({ doc, score: cosine(qv, doc.embedding as number[]) }))
       .filter((s) => s.score > 0)
       .sort((a, b) => b.score - a.score);
+    vecRanked = perChannelLimit ? vecAll.slice(0, perChannelLimit) : vecAll;
   }
 
   const byId = new Map<string, HybridHit>();

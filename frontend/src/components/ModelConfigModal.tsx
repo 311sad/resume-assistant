@@ -9,6 +9,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FolderOpen,
   KeyRound,
   Layers,
   MessageSquare,
@@ -21,7 +22,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { api, probeBackend } from '../api/client';
+import { api, isLocalBaseUrl, probeBackend } from '../api/client';
 import { resolveVendorIcon } from '../domain/vendorIcons';
 import {
   ModelProfile,
@@ -34,6 +35,7 @@ import {
   countStoredKeys,
   createProfile,
   defaultParamsForKind,
+  resolveModelConfigMap,
   resolveStageProfile,
 } from '../domain/modelProfiles';
 import {
@@ -43,6 +45,7 @@ import {
   VendorSuggestion,
   VendorTemplate,
   guessModelKindById,
+  isTranslationOnlyModelId,
   mergeVendorCatalog,
   normalizeVendorUrl,
   readCachedRemoteCatalog,
@@ -55,11 +58,45 @@ interface ModelConfigModalProps {
   library: ModelProfileLibrary;
   onSave: (next: ModelProfileLibrary) => void;
   onClearStoredKeys: () => void;
+  onEmbeddingsSynced?: () => void;
   onClose: () => void;
 }
 
 type ModalSection = 'vendors' | 'stages';
 type VendorInnerTab = 'conn' | 'models';
+
+const LOCAL_FOLDER_PROTOCOL = 'local://sentence-transformers';
+
+const LOCAL_MODEL_MARKER_FILES = new Set([
+  'config.json',
+  'modules.json',
+  'sentence_bert_config.json',
+  'tokenizer.json',
+  'tokenizer_config.json',
+  'pytorch_model.bin',
+  'model.safetensors',
+  'model.onnx',
+]);
+
+function isLocalModelMarkerFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    LOCAL_MODEL_MARKER_FILES.has(lower) ||
+    lower.endsWith('.safetensors') ||
+    lower.endsWith('.onnx') ||
+    lower.endsWith('.gguf')
+  );
+}
+
+function isLocalFolderUrl(url: string | undefined | null): boolean {
+  return (url ?? '').trim().toLowerCase().startsWith('local://');
+}
+
+function folderDisplayName(rawPath: string, fallbackName?: string): string {
+  const clean = rawPath.replace(/[\\/]+$/, '');
+  const seg = clean.split(/[\\/]/).filter(Boolean).pop();
+  return seg || fallbackName || rawPath || '未选择文件夹';
+}
 
 /**
  * 官方 AI / LLM 品牌矢量图标（基于 @lobehub/icons-static-svg 本地静态打包，
@@ -162,6 +199,7 @@ export function ModelConfigModal({
   library,
   onSave,
   onClearStoredKeys,
+  onEmbeddingsSynced,
   onClose,
 }: ModelConfigModalProps) {
   const [remoteProviders, setRemoteProviders] = useState<VendorTemplate[]>(
@@ -197,6 +235,83 @@ export function ModelConfigModal({
     Record<string, { status: 'idle' | 'testing' | 'ok' | 'err'; text: string; detail?: string }>
   >({});
   const [statusBanner, setStatusBanner] = useState('');
+  const [embedStats, setEmbedStats] = useState<{
+    bagu: { total: number; ready: number; pending: number };
+    exemplars: { total: number; ready: number; pending: number };
+    total: number;
+    ready: number;
+    pending: number;
+    dims: number[];
+  } | null>(null);
+  const [embedSyncing, setEmbedSyncing] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const folderPickTargetRef = useRef<{ targetVendorUid?: string; targetModelId?: string }>({});
+
+  const refreshEmbedStats = async (lib: ModelProfileLibrary) => {
+    const live = await probeBackend();
+    if (!live) {
+      setEmbedStats(null);
+      return;
+    }
+    try {
+      const res = await api.knowledge.embeddingStatus(resolveModelConfigMap(lib));
+      setEmbedStats({
+        bagu: res.bagu,
+        exemplars: res.exemplars,
+        total: res.total,
+        ready: res.ready,
+        pending: res.pending,
+        dims: res.dims,
+      });
+    } catch {
+      // 静默忽略统计拉取失败
+    }
+  };
+
+  const handleSyncKnowledgeEmbeddings = async (force = false) => {
+    if (embedSyncing) return;
+    const live = await probeBackend();
+    if (!live) {
+      setStatusBanner('本地后端未启动，无法执行统一向量化');
+      return;
+    }
+    const cfg = resolveModelConfigMap(draft);
+    const embedSlot = cfg.embedding.enabledOverride ? cfg.embedding : cfg.default;
+    if (!embedSlot.baseUrl.trim() || !embedSlot.model.trim()) {
+      setStatusBanner('请先在上方「向量检索（Embedding）」选择已配置的本地或云端向量模型');
+      return;
+    }
+    // 同步前自动落盘当前配置，避免用户忘记点保存
+    onSave(draft);
+    setEmbedSyncing(true);
+    setStatusBanner(force ? '正在用当前向量模型全量重算知识库向量…' : '正在将待向量化的知识库文本统一向量化…');
+    try {
+      const res = await api.knowledge.syncEmbeddingsBatched(
+        { force, scope: 'all', batchLimit: 24 },
+        cfg,
+        (prog) => {
+          setEmbedStats(prog.stats);
+          const scopeTotal = prog.stats.total;
+          const doneCount = force ? prog.processedTotal : prog.stats.ready;
+          setStatusBanner(
+            `向量化中：已完成 ${doneCount} / ${scopeTotal} 条（本轮已处理 ${prog.processedTotal} 条）…`,
+          );
+        },
+      );
+      setEmbedStats(res.stats);
+      setStatusBanner(
+        res.processedTotal > 0
+          ? `向量化完成：八股 ${res.processedBagu} 条、模范切片 ${res.processedExemplars} 条（${res.dim}维 · ${res.model}）`
+          : `全部 ${res.stats.total} 条记录均已向量化（如需换模型请点「全部重算」）`,
+      );
+      onEmbeddingsSynced?.();
+    } catch (err) {
+      setStatusBanner(`统一向量化失败：${err instanceof Error ? err.message : '请检查向量模型配置'}`);
+    } finally {
+      setEmbedSyncing(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -215,6 +330,7 @@ export function ModelConfigModal({
     setPickerQuery('');
     setTestStateByModel({});
     setStatusBanner('');
+    void refreshEmbedStats({ profiles, bindings: { ...library.bindings }, vendors });
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -264,7 +380,7 @@ export function ModelConfigModal({
 
   const getVendorTab = (v: VendorCardInstance): VendorInnerTab => {
     if (vendorInnerTabs[v.uid]) return vendorInnerTabs[v.uid];
-    const isLocal = /127\.0\.0\.1|localhost/i.test(v.baseUrl);
+    const isLocal = isLocalBaseUrl(v.baseUrl);
     return v.apiKey.trim() || isLocal ? 'models' : 'conn';
   };
 
@@ -272,8 +388,198 @@ export function ModelConfigModal({
     setVendorInnerTabs((prev) => ({ ...prev, [vuid]: tab }));
   };
 
+  /** 同步触发浏览器原生文件夹选择框（webkitdirectory），随后由后端按文件指纹自动补全本机绝对路径 */
+  const handlePickLocalModelFolder = (targetVendorUid?: string, targetModelId?: string) => {
+    if (pickingFolder) return;
+    folderPickTargetRef.current = { targetVendorUid, targetModelId };
+    const input = folderInputRef.current;
+    if (!input) return;
+    input.setAttribute('webkitdirectory', '');
+    input.setAttribute('directory', '');
+    input.value = '';
+    input.click();
+  };
+
+  const handleBrowserFolderChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+
+    const rawFiles = Array.from(fileList);
+    const { targetVendorUid, targetModelId } = folderPickTargetRef.current;
+
+    const firstRel = (rawFiles[0].webkitRelativePath || rawFiles[0].name || '').replace(/\\/g, '/');
+    const rootFolderName = firstRel.includes('/')
+      ? firstRel.split('/')[0].trim()
+      : (rawFiles[0].name || 'local-model').trim();
+
+    // 若运行于支持 File.path 的桌面容器（Electron/WebView），直接提取宿主机目录绝对路径
+    let nativeDirPath = '';
+    const firstNativePath = (rawFiles[0] as unknown as { path?: string }).path;
+    if (typeof firstNativePath === 'string' && firstNativePath.trim()) {
+      const normNative = firstNativePath.replace(/\\/g, '/');
+      if (firstRel && normNative.endsWith(firstRel)) {
+        const prefix = normNative.slice(0, normNative.length - firstRel.length).replace(/\/+$/, '');
+        nativeDirPath = `${prefix}/${rootFolderName}`;
+      }
+    }
+
+    const allEntries = rawFiles.map((f) => {
+      const rel = (f.webkitRelativePath || f.name).replace(/\\/g, '/');
+      const innerRel = rel.startsWith(`${rootFolderName}/`) ? rel.slice(rootFolderName.length + 1) : rel;
+      return {
+        relativePath: innerRel,
+        size: typeof f.size === 'number' ? f.size : -1,
+      };
+    });
+
+    const clientDetected = Array.from(
+      new Set(
+        allEntries
+          .map((item) => item.relativePath.split('/').pop() ?? item.relativePath)
+          .filter(isLocalModelMarkerFile),
+      ),
+    );
+
+    const fingerprintFiles = [...allEntries]
+      .sort((a, b) => {
+        const aMarker = isLocalModelMarkerFile(a.relativePath.split('/').pop() ?? '') ? 1 : 0;
+        const bMarker = isLocalModelMarkerFile(b.relativePath.split('/').pop() ?? '') ? 1 : 0;
+        if (aMarker !== bMarker) return bMarker - aMarker;
+        const aRoot = a.relativePath.includes('/') ? 0 : 1;
+        const bRoot = b.relativePath.includes('/') ? 0 : 1;
+        if (aRoot !== bRoot) return bRoot - aRoot;
+        return b.size - a.size;
+      })
+      .slice(0, 60);
+
+    setPickingFolder(true);
+    setStatusBanner(`正在定位本机模型目录「${rootFolderName}」…`);
+    try {
+      let folderPath = nativeDirPath || rootFolderName;
+      let folderName = rootFolderName;
+      let hasModelFiles = clientDetected.length > 0;
+      let resolvedOnDisk = Boolean(nativeDirPath);
+
+      const live = await probeBackend();
+      if (live) {
+        try {
+          const res = await api.models.pickFolder({
+            folderName: nativeDirPath || rootFolderName,
+            files: fingerprintFiles,
+          });
+          if (!res.cancelled && res.path.trim()) {
+            folderPath = res.path.trim();
+            folderName = res.name.trim() || folderDisplayName(folderPath, rootFolderName);
+            hasModelFiles = res.hasModelFiles || hasModelFiles;
+            resolvedOnDisk = res.resolvedOnDisk !== false;
+          }
+        } catch {
+          // 后端解析失败时保留浏览器已选目录信息，允许用户在路径输入框补充
+        }
+      }
+
+      let resolvedVendorUid = '';
+      let duplicated = false;
+      let resolvedModelId = targetModelId ?? '';
+
+      setDraft((prev) => {
+        const curVendors = prev.vendors ?? [];
+        const existingVendor =
+          (targetVendorUid ? curVendors.find((v) => v.uid === targetVendorUid) : undefined) ??
+          curVendors.find((v) => isLocalFolderUrl(v.baseUrl));
+
+        const localVendor: VendorCardInstance = existingVendor ?? {
+          uid: `vc-local-st-${Date.now().toString(36)}`,
+          templateId: 'local-st',
+          name: '本机模型',
+          baseUrl: LOCAL_FOLDER_PROTOCOL,
+          apiKey: '',
+        };
+        resolvedVendorUid = localVendor.uid;
+
+        const nextVendors = existingVendor ? curVendors : [localVendor, ...curVendors];
+
+        if (targetModelId) {
+          return {
+            ...prev,
+            vendors: nextVendors,
+            profiles: prev.profiles.map((p) =>
+              p.id === targetModelId
+                ? {
+                    ...p,
+                    vendorId: localVendor.uid,
+                    vendorName: localVendor.name,
+                    name: folderName,
+                    baseUrl: LOCAL_FOLDER_PROTOCOL,
+                    apiKey: '',
+                    model: folderPath,
+                  }
+                : p,
+            ),
+          };
+        }
+
+        const same = prev.profiles.find(
+          (p) => p.vendorId === localVendor.uid && p.model.trim().toLowerCase() === folderPath.toLowerCase(),
+        );
+        if (same) {
+          duplicated = true;
+          resolvedModelId = same.id;
+          return { ...prev, vendors: nextVendors };
+        }
+
+        const created = createProfile({
+          name: folderName,
+          kind: 'embedding',
+          baseUrl: LOCAL_FOLDER_PROTOCOL,
+          apiKey: '',
+          model: folderPath,
+          temperature: 0,
+          vendorId: localVendor.uid,
+          vendorName: localVendor.name,
+        });
+        resolvedModelId = created.id;
+
+        return {
+          ...prev,
+          vendors: nextVendors,
+          profiles: [created, ...prev.profiles],
+        };
+      });
+
+      setSection('vendors');
+      if (resolvedVendorUid) {
+        setExpandedVendorUid(resolvedVendorUid);
+        setVendorTab(resolvedVendorUid, 'models');
+      }
+      if (resolvedModelId) {
+        setExpandedModelId(resolvedModelId);
+      }
+
+      if (duplicated) {
+        setStatusBanner(`本机模型「${folderName}」已在列表中`);
+      } else if (!resolvedOnDisk) {
+        setStatusBanner(`已导入「${folderName}」，未自动匹配到磁盘绝对路径，请在下方路径框确认或补全完整路径`);
+      } else if (hasModelFiles) {
+        setStatusBanner(`已导入本机模型「${folderName}」（${folderPath}），可在「业务阶段分配」中配置使用`);
+      } else {
+        setStatusBanner(`已导入目录「${folderName}」（未检测到 config.json / 权重文件，请确认已选到具体模型目录）`);
+      }
+    } catch (err) {
+      setStatusBanner(`选择文件夹失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
   /** 从开源/内置目录添加一张新厂商大卡片，并自动展开至「连接设置」 */
   const handleAddVendorFromTemplate = (tpl?: VendorTemplate) => {
+    if (tpl && isLocalFolderUrl(tpl.baseUrl)) {
+      setPickerOpen(false);
+      setPickerQuery('');
+      void handlePickLocalModelFolder();
+      return;
+    }
     const isCustom = !tpl;
     const uid = `vc-${tpl?.id ?? 'custom'}-${Date.now().toString(36)}`;
     const newVendor: VendorCardInstance = {
@@ -516,7 +822,7 @@ export function ModelConfigModal({
   const handleDiscoverVendorModels = async (vendor: VendorCardInstance) => {
     const url = vendor.baseUrl.trim();
     const cleanedKey = vendor.apiKey.replace(/[\r\n]+/g, '').trim().replace(/^(?:Bearer\s+)+/i, '').trim();
-    const isLocal = /127\.0\.0\.1|localhost/i.test(url);
+    const isLocal = isLocalBaseUrl(url);
 
     if (!url) {
       setVendorTab(vendor.uid, 'conn');
@@ -582,7 +888,7 @@ export function ModelConfigModal({
     const url = vendor.baseUrl.trim();
     const modelId = modelProfile.model.trim();
     const cleanedKey = vendor.apiKey.replace(/[\r\n]+/g, '').trim().replace(/^(?:Bearer\s+)+/i, '').trim();
-    const isLocal = /127\.0\.0\.1|localhost/i.test(url);
+    const isLocal = isLocalBaseUrl(url);
 
     if (!url) {
       setVendorTab(vendor.uid, 'conn');
@@ -592,6 +898,16 @@ export function ModelConfigModal({
     if (!modelId) {
       setExpandedModelId(modelProfile.id);
       setStatusBanner('请先选择或输入模型名后再检测连接');
+      return;
+    }
+
+    if ((modelProfile.kind === 'chat' || modelProfile.kind === 'vision') && isTranslationOnlyModelId(modelId)) {
+      const note = `${modelId} 是专用翻译模型（需要 input.target_lang 等翻译参数），不支持通用对话接口，无法用于简历分析、模拟面试等阶段；请改用通用对话模型（如 qwen-plus、qwen3-max、deepseek-chat）`;
+      setTestStateByModel((prev) => ({
+        ...prev,
+        [modelProfile.id]: { status: 'err', text: '翻译专用模型', detail: note },
+      }));
+      setStatusBanner(note);
       return;
     }
 
@@ -609,13 +925,31 @@ export function ModelConfigModal({
           model: modelId,
           kind: modelProfile.kind,
           tokenParam: modelProfile.params?.tokenParam,
+          ...(modelProfile.kind === 'embedding'
+            ? {
+                embedDim: modelProfile.params?.embedDim,
+                embedNorm: modelProfile.params?.embedNorm,
+              }
+            : {}),
         });
+        const metaParts = [
+          res.dim ? `${res.dim}维${res.dimFallback ? '(默认)' : ''}` : '',
+          res.device ? res.device : '',
+          `${res.latencyMs}ms`,
+        ].filter(Boolean);
         setTestStateByModel((prev) => ({
           ...prev,
-          [modelProfile.id]: { status: 'ok', text: `可用 ${res.latencyMs}ms` },
+          [modelProfile.id]: { status: 'ok', text: `可用 ${metaParts.join(' · ')}` },
         }));
-        setStatusBanner(`${vendor.name} · ${modelId} 连接正常（${res.latencyMs}ms）`);
+        setStatusBanner(
+          res.dimFallback
+            ? `${vendor.name} · ${modelId} 连接正常（不支持自定义维度，已回退默认 ${res.dim ?? ''}维 · ${res.latencyMs}ms）`
+            : `${vendor.name} · ${modelId} 连接正常（${metaParts.join(' · ')}）`,
+        );
       } else {
+        if (url.toLowerCase().startsWith('local://')) {
+          throw new Error('本机权重目录模型需要启动本地后端（server）后才能加载检测');
+        }
         if (!cleanedKey && !isLocal) {
           setTestStateByModel((prev) => ({
             ...prev,
@@ -673,38 +1007,27 @@ export function ModelConfigModal({
               />
             </div>
             <div className="field-group">
-              <label className="field-label">上下文窗口</label>
-              <input
-                type="text"
-                className="input input-compact"
-                placeholder="自动检测（默认 16K）"
-                value={p.contextWindow ?? ''}
-                onChange={(e) => handlePatchModelParam(m.id, 'contextWindow', e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="field-group">
-            <span className="field-label">Token 限制参数</span>
-            <div className="vc-radio-row">
-              <label className="vc-radio-item">
-                <input
-                  type="radio"
-                  name={`tp-${m.id}`}
-                  checked={p.tokenParam !== 'max_tokens'}
-                  onChange={() => handlePatchModelParam(m.id, 'tokenParam', 'max_completion_tokens')}
-                />
-                <span className="meta-mono">max_completion_tokens</span>
-              </label>
-              <label className="vc-radio-item">
-                <input
-                  type="radio"
-                  name={`tp-${m.id}`}
-                  checked={p.tokenParam === 'max_tokens'}
-                  onChange={() => handlePatchModelParam(m.id, 'tokenParam', 'max_tokens')}
-                />
-                <span className="meta-mono">max_tokens</span>
-              </label>
+              <span className="field-label">Token 限制参数</span>
+              <div className="vc-radio-row">
+                <label className="vc-radio-item">
+                  <input
+                    type="radio"
+                    name={`tp-${m.id}`}
+                    checked={p.tokenParam !== 'max_tokens'}
+                    onChange={() => handlePatchModelParam(m.id, 'tokenParam', 'max_completion_tokens')}
+                  />
+                  <span className="meta-mono">max_completion_tokens</span>
+                </label>
+                <label className="vc-radio-item">
+                  <input
+                    type="radio"
+                    name={`tp-${m.id}`}
+                    checked={p.tokenParam === 'max_tokens'}
+                    onChange={() => handlePatchModelParam(m.id, 'tokenParam', 'max_tokens')}
+                  />
+                  <span className="meta-mono">max_tokens</span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -786,30 +1109,47 @@ export function ModelConfigModal({
             </div>
           </div>
 
+          <div className="field-group">
+            <div className="mc-field-head">
+              <label className="field-label">Temperature</label>
+              <span className="vc-slider-pill">{Number(m.temperature ?? 0.1).toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={Number(m.temperature ?? 0.1)}
+              onChange={(e) => handlePatchModel(m.id, { temperature: Number(e.target.value) })}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    if (m.kind === 'embedding') {
+      return (
+        <div className="vc-adv-grid">
           <div className="vc-two-col">
             <div className="field-group">
-              <div className="mc-field-head">
-                <label className="field-label">Temperature</label>
-                <span className="vc-slider-pill">{Number(m.temperature ?? 0.1).toFixed(2)}</span>
-              </div>
+              <label className="field-label">输出向量维度 (dimensions)</label>
               <input
-                type="range"
-                min="0"
-                max="1"
-                step="0.05"
-                value={Number(m.temperature ?? 0.1)}
-                onChange={(e) => handlePatchModel(m.id, { temperature: Number(e.target.value) })}
+                type="text"
+                className="input input-compact"
+                placeholder="由模型决定（如 1024 / 512）"
+                value={p.embedDim ?? ''}
+                onChange={(e) => handlePatchModelParam(m.id, 'embedDim', e.target.value)}
               />
             </div>
             <div className="vc-switch-row">
-              <span className="field-label">流式响应</span>
+              <span className="field-label">L2 向量归一化 (Normalize)</span>
               <button
                 type="button"
                 className="toggle-btn toggle-btn-compact"
-                aria-pressed={p.stream !== false}
-                onClick={() => handlePatchModelParam(m.id, 'stream', p.stream === false)}
+                aria-pressed={p.embedNorm !== false}
+                onClick={() => handlePatchModelParam(m.id, 'embedNorm', p.embedNorm === false)}
               >
-                <span className={`switch-track ${p.stream !== false ? 'is-on' : ''}`}>
+                <span className={`switch-track ${p.embedNorm !== false ? 'is-on' : ''}`}>
                   <span className="switch-thumb" />
                 </span>
               </button>
@@ -819,157 +1159,7 @@ export function ModelConfigModal({
       );
     }
 
-    if (m.kind === 'asr') {
-      return (
-        <div className="vc-adv-grid">
-          <div className="vc-two-col">
-            <div className="vc-switch-box">
-              <span className="field-label">开启时间戳 (Timestamps)</span>
-              <button
-                type="button"
-                className="toggle-btn toggle-btn-compact"
-                aria-pressed={Boolean(p.asrTimestamps)}
-                onClick={() => handlePatchModelParam(m.id, 'asrTimestamps', !p.asrTimestamps)}
-              >
-                <span className={`switch-track ${p.asrTimestamps ? 'is-on' : ''}`}>
-                  <span className="switch-thumb" />
-                </span>
-              </button>
-            </div>
-            <div className="vc-switch-box">
-              <span className="field-label">说话人分离 (Diarization)</span>
-              <button
-                type="button"
-                className="toggle-btn toggle-btn-compact"
-                aria-pressed={Boolean(p.asrDiarization)}
-                onClick={() => handlePatchModelParam(m.id, 'asrDiarization', !p.asrDiarization)}
-              >
-                <span className={`switch-track ${p.asrDiarization ? 'is-on' : ''}`}>
-                  <span className="switch-thumb" />
-                </span>
-              </button>
-            </div>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">识别语言 (language)</label>
-            <select
-              className="select select-compact"
-              value={p.asrLang ?? 'auto'}
-              onChange={(e) => handlePatchModelParam(m.id, 'asrLang', e.target.value as 'auto' | 'zh' | 'en')}
-            >
-              <option value="auto">自动检测（中英混合推荐）</option>
-              <option value="zh">中文 (zh)</option>
-              <option value="en">英文 (en)</option>
-            </select>
-          </div>
-        </div>
-      );
-    }
-
-    if (m.kind === 'tts') {
-      return (
-        <div className="vc-adv-grid">
-          <div className="vc-two-col">
-            <div className="field-group">
-              <label className="field-label">音色选择 (Voice)</label>
-              <input
-                type="text"
-                className="input input-compact"
-                placeholder="alloy / cherry / longxiaochun"
-                value={p.ttsVoice ?? 'alloy'}
-                onChange={(e) => handlePatchModelParam(m.id, 'ttsVoice', e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <div className="mc-field-head">
-                <label className="field-label">语速控制 (Speed)</label>
-                <span className="vc-slider-pill">{(p.ttsSpeed ?? 1).toFixed(2)}x</span>
-              </div>
-              <input
-                type="range"
-                min="0.5"
-                max="2"
-                step="0.05"
-                value={p.ttsSpeed ?? 1}
-                onChange={(e) => handlePatchModelParam(m.id, 'ttsSpeed', Number(e.target.value))}
-              />
-            </div>
-          </div>
-
-          <div className="vc-two-col">
-            <div className="field-group">
-              <label className="field-label">风格控制 (Style / Instructions)</label>
-              <input
-                type="text"
-                className="input input-compact"
-                placeholder="如：沉稳专业的技术面试官语气"
-                value={p.ttsStyle ?? ''}
-                onChange={(e) => handlePatchModelParam(m.id, 'ttsStyle', e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label className="field-label">输出格式 (response_format)</label>
-              <select
-                className="select select-compact"
-                value={p.ttsFormat ?? 'mp3'}
-                onChange={(e) =>
-                  handlePatchModelParam(m.id, 'ttsFormat', e.target.value as 'mp3' | 'wav' | 'pcm' | 'opus')
-                }
-              >
-                <option value="mp3">mp3</option>
-                <option value="wav">wav</option>
-                <option value="pcm">pcm</option>
-                <option value="opus">opus</option>
-              </select>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    /* embedding 向量嵌入 */
-    return (
-      <div className="vc-adv-grid">
-        <div className="vc-two-col">
-          <div className="field-group">
-            <label className="field-label">输出向量维度 (dimensions)</label>
-            <input
-              type="text"
-              className="input input-compact"
-              placeholder="由模型决定（如 1024 / 1536）"
-              value={p.embedDim ?? ''}
-              onChange={(e) => handlePatchModelParam(m.id, 'embedDim', e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label className="field-label">编码格式 (encoding_format)</label>
-            <select
-              className="select select-compact"
-              value={p.embedFormat ?? 'float'}
-              onChange={(e) => handlePatchModelParam(m.id, 'embedFormat', e.target.value as 'float' | 'base64')}
-            >
-              <option value="float">float</option>
-              <option value="base64">base64</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="vc-switch-row">
-          <span className="field-label">L2 向量归一化 (Normalize)</span>
-          <button
-            type="button"
-            className="toggle-btn toggle-btn-compact"
-            aria-pressed={p.embedNorm !== false}
-            onClick={() => handlePatchModelParam(m.id, 'embedNorm', p.embedNorm === false)}
-          >
-            <span className={`switch-track ${p.embedNorm !== false ? 'is-on' : ''}`}>
-              <span className="switch-thumb" />
-            </span>
-          </button>
-        </div>
-      </div>
-    );
+    return null;
   };
 
   const storedKeys = countStoredKeys(draft);
@@ -986,6 +1176,16 @@ export function ModelConfigModal({
       }}
     >
       <div className="modal-dialog vc-modal-dialog">
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          style={{ display: 'none' }}
+          tabIndex={-1}
+          aria-hidden="true"
+          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+          onChange={(e) => void handleBrowserFolderChange(e)}
+        />
         {/* 顶部栏：留白舒展，右侧放置「+ 模型厂商」入口 */}
         <div className="modal-header vc-modal-header">
           <div className="toolbar-group">
@@ -1014,6 +1214,16 @@ export function ModelConfigModal({
           </div>
 
           <div className="toolbar-group" ref={pickerRef}>
+            <button
+              type="button"
+              className="btn btn-compact"
+              disabled={pickingFolder}
+              onClick={() => void handlePickLocalModelFolder()}
+            >
+              <FolderOpen size={13} aria-hidden="true" />
+              <span>{pickingFolder ? '选择中…' : '本机模型'}</span>
+            </button>
+
             <div className="vc-picker-anchor">
               <button
                 type="button"
@@ -1086,10 +1296,16 @@ export function ModelConfigModal({
                                 <VendorBrandIcon vendorId={tpl.id} label={tpl.label} />
                                 <div className="vc-picker-item-meta">
                                   <span className="vc-picker-item-name">{tpl.label}</span>
-                                  <span className="vc-picker-item-sub">{tpl.baseUrl}</span>
+                                  <span className="vc-picker-item-sub">
+                                    {isLocalFolderUrl(tpl.baseUrl)
+                                      ? tpl.note || '选择本机模型文件夹'
+                                      : tpl.baseUrl}
+                                  </span>
                                 </div>
                               </div>
-                              <span className="vc-picker-add-tag">+ 添加</span>
+                              <span className="vc-picker-add-tag">
+                                {isLocalFolderUrl(tpl.baseUrl) ? '选择目录' : '+ 添加'}
+                              </span>
                             </button>
                           ))}
                         </div>
@@ -1112,18 +1328,29 @@ export function ModelConfigModal({
           {section === 'vendors' ? (
             vendors.length === 0 ? (
               <div className="empty-state">
-                <strong>暂未添加模型厂商</strong>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => {
-                    setPickerQuery('');
-                    setPickerOpen(true);
-                  }}
-                >
-                  <Plus size={14} aria-hidden="true" />
-                  <span>添加模型厂商</span>
-                </button>
+                <strong>暂未添加模型</strong>
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setPickerQuery('');
+                      setPickerOpen(true);
+                    }}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    <span>添加模型厂商</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={pickingFolder}
+                    onClick={() => void handlePickLocalModelFolder()}
+                  >
+                    <FolderOpen size={14} aria-hidden="true" />
+                    <span>{pickingFolder ? '选择中…' : '选择本机模型'}</span>
+                  </button>
+                </div>
               </div>
             ) : (
             <div className="vc-card-stack">
@@ -1133,7 +1360,8 @@ export function ModelConfigModal({
                 const vendorModels = draft.profiles.filter((p) => p.vendorId === vendor.uid);
                 const tpl = catalog.find((c) => c.id === vendor.templateId);
                 const isLocal =
-                  tpl?.group === '本地自托管' || /127\.0\.0\.1|localhost/i.test(vendor.baseUrl);
+                  tpl?.group === '本地自托管' || isLocalBaseUrl(vendor.baseUrl);
+                const isLocalDir = vendor.baseUrl.trim().toLowerCase().startsWith('local://');
                 const isReady = vendor.apiKey.trim().length > 0 || isLocal;
                 const showKey = Boolean(showKeyByVendor[vendor.uid]);
 
@@ -1174,20 +1402,26 @@ export function ModelConfigModal({
                             <span className="vc-meta-pill">{vendorModels.length} 个模型</span>
                             {tpl ? <span className="vc-meta-pill is-subtle">平台模板</span> : null}
                           </div>
-                          <div className="vc-vendor-url">{vendor.baseUrl || '未填写 API 地址'}</div>
+                          <div className="vc-vendor-url">
+                            {isLocalDir
+                              ? vendorModels[0]?.model || '本机模型文件夹'
+                              : vendor.baseUrl || '未填写 API 地址'}
+                          </div>
                         </div>
                       </div>
 
                       <div className="vc-vendor-actions" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          className="btn btn-compact btn-ghost"
-                          onClick={() => handleDuplicateVendor(vendor)}
-                          title="复制平台"
-                        >
-                          <Copy size={12} aria-hidden="true" />
-                          <span>复制平台</span>
-                        </button>
+                        {!isLocalDir ? (
+                          <button
+                            type="button"
+                            className="btn btn-compact btn-ghost"
+                            onClick={() => handleDuplicateVendor(vendor)}
+                            title="复制平台"
+                          >
+                            <Copy size={12} aria-hidden="true" />
+                            <span>复制平台</span>
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="btn btn-compact btn-ghost btn-icon-only vc-del-btn"
@@ -1208,33 +1442,35 @@ export function ModelConfigModal({
                       </div>
                     </div>
 
-                    {/* 二级：展开态（连接设置 | 模型列表） */}
+                    {/* 二级：展开态（本机目录模型不显示 API 地址与 API Key，直接展示文件夹列表） */}
                     {isExpanded ? (
                       <div className="vc-vendor-body">
-                        <div className="vc-inner-tabs" role="tablist">
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={innerTab === 'conn'}
-                            className={`vc-inner-tab ${innerTab === 'conn' ? 'is-active' : ''}`}
-                            onClick={() => setVendorTab(vendor.uid, 'conn')}
-                          >
-                            <Settings2 size={13} aria-hidden="true" />
-                            <span>连接设置</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={innerTab === 'models'}
-                            className={`vc-inner-tab ${innerTab === 'models' ? 'is-active' : ''}`}
-                            onClick={() => setVendorTab(vendor.uid, 'models')}
-                          >
-                            <Layers size={13} aria-hidden="true" />
-                            <span>模型列表 ({vendorModels.length})</span>
-                          </button>
-                        </div>
+                        {!isLocalDir ? (
+                          <div className="vc-inner-tabs" role="tablist">
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={innerTab === 'conn'}
+                              className={`vc-inner-tab ${innerTab === 'conn' ? 'is-active' : ''}`}
+                              onClick={() => setVendorTab(vendor.uid, 'conn')}
+                            >
+                              <Settings2 size={13} aria-hidden="true" />
+                              <span>连接设置</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={innerTab === 'models'}
+                              className={`vc-inner-tab ${innerTab === 'models' ? 'is-active' : ''}`}
+                              onClick={() => setVendorTab(vendor.uid, 'models')}
+                            >
+                              <Layers size={13} aria-hidden="true" />
+                              <span>模型列表 ({vendorModels.length})</span>
+                            </button>
+                          </div>
+                        ) : null}
 
-                        {innerTab === 'conn' ? (
+                        {!isLocalDir && innerTab === 'conn' ? (
                           <div className="vc-conn-panel">
                             {vendor.templateId === 'custom' ? (
                               <div className="field-group">
@@ -1292,46 +1528,72 @@ export function ModelConfigModal({
                         ) : (
                           <div className="vc-models-panel">
                             <div className="vc-models-bar">
-                              <span className="field-label">平台模型</span>
+                              <span className="field-label">{isLocalDir ? '模型文件夹' : '平台模型'}</span>
                               <div className="toolbar-group">
-                                <button
-                                  type="button"
-                                  className="btn btn-compact btn-ghost"
-                                  disabled={discoveringVendorUid === vendor.uid || !vendor.baseUrl.trim()}
-                                  onClick={() => void handleDiscoverVendorModels(vendor)}
-                                  title="向当前平台的 /models 接口拉取可用模型清单"
-                                >
-                                  <RefreshCw
-                                    size={12}
-                                    aria-hidden="true"
-                                    className={discoveringVendorUid === vendor.uid ? 'icon-spin' : ''}
-                                  />
-                                  <span>
-                                    {discoveringVendorUid === vendor.uid ? '拉取中…' : '拉取 /models'}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-compact btn-primary"
-                                  onClick={() => handleAddModelToVendor(vendor)}
-                                >
-                                  <Plus size={13} aria-hidden="true" />
-                                  <span>添加模型</span>
-                                </button>
+                                {isLocalDir ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact btn-primary"
+                                    disabled={pickingFolder}
+                                    onClick={() => void handlePickLocalModelFolder(vendor.uid)}
+                                  >
+                                    <FolderOpen size={13} aria-hidden="true" />
+                                    <span>{pickingFolder ? '选择中…' : '选择模型文件夹'}</span>
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact btn-ghost"
+                                      disabled={discoveringVendorUid === vendor.uid || !vendor.baseUrl.trim()}
+                                      onClick={() => void handleDiscoverVendorModels(vendor)}
+                                      title="向当前平台的 /models 接口拉取可用模型清单"
+                                    >
+                                      <RefreshCw
+                                        size={12}
+                                        aria-hidden="true"
+                                        className={discoveringVendorUid === vendor.uid ? 'icon-spin' : ''}
+                                      />
+                                      <span>
+                                        {discoveringVendorUid === vendor.uid ? '拉取中…' : '拉取 /models'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-compact btn-primary"
+                                      onClick={() => handleAddModelToVendor(vendor)}
+                                    >
+                                      <Plus size={13} aria-hidden="true" />
+                                      <span>添加模型</span>
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             </div>
 
                             {vendorModels.length === 0 ? (
                               <div className="vc-empty-models">
-                                <span>当前平台暂未添加模型</span>
-                                <button
-                                  type="button"
-                                  className="btn btn-compact btn-primary"
-                                  onClick={() => handleAddModelToVendor(vendor)}
-                                >
-                                  <Plus size={13} aria-hidden="true" />
-                                  <span>添加第一个模型</span>
-                                </button>
+                                <span>{isLocalDir ? '暂未选择模型文件夹' : '当前平台暂未添加模型'}</span>
+                                {isLocalDir ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact btn-primary"
+                                    disabled={pickingFolder}
+                                    onClick={() => void handlePickLocalModelFolder(vendor.uid)}
+                                  >
+                                    <FolderOpen size={13} aria-hidden="true" />
+                                    <span>{pickingFolder ? '选择中…' : '选择模型文件夹'}</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-compact btn-primary"
+                                    onClick={() => handleAddModelToVendor(vendor)}
+                                  >
+                                    <Plus size={13} aria-hidden="true" />
+                                    <span>添加第一个模型</span>
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <div className="vc-subcard-list">
@@ -1360,13 +1622,23 @@ export function ModelConfigModal({
                                         }}
                                       >
                                         <div className="vc-model-subhead-left">
-                                          <span className="vc-model-id-text">
-                                            {m.model || '未填写模型名'}
+                                          <span className="vc-model-id-text" title={m.model}>
+                                            {isLocalDir
+                                              ? folderDisplayName(m.model, m.name)
+                                              : m.model || '未填写模型名'}
                                           </span>
                                           <span className={getKindBadgeClass(m.kind)}>
                                             <KindIcon kind={m.kind} />
                                             <span>{PROFILE_KIND_LABEL[m.kind]}</span>
                                           </span>
+                                          {!isLocalDir && isTranslationOnlyModelId(m.model) ? (
+                                            <span
+                                              className="mc-kind-badge is-translate"
+                                              title="专用翻译模型：仅支持翻译接口（input.target_lang 等参数），不能用于对话类阶段"
+                                            >
+                                              翻译
+                                            </span>
+                                          ) : null}
                                         </div>
 
                                         <div
@@ -1430,43 +1702,81 @@ export function ModelConfigModal({
 
                                       {isModelOpen ? (
                                         <div className="vc-model-subbody">
-                                          {/* 模型名：左下拉快选预设/已拉取模型 + 右自由输入任意自定义模型名 */}
-                                          <div className="field-group">
-                                            <label className="field-label">模型</label>
-                                            <div className="vc-two-col">
-                                              <select
-                                                className="select select-compact"
-                                                aria-label="从预设模型快选"
-                                                value={presetIds.includes(m.model) ? m.model : ''}
-                                                onChange={(e) => {
-                                                  if (!e.target.value) return;
-                                                  const picked = e.target.value;
-                                                  handlePatchModel(m.id, {
-                                                    model: picked,
-                                                    kind: guessModelKindById(picked),
-                                                  });
-                                                }}
-                                              >
-                                                <option value="">-- 从预设 / 已拉取列表选择 --</option>
-                                                {presetIds.map((pid) => (
-                                                  <option key={pid} value={pid}>
-                                                    {pid}
-                                                  </option>
-                                                ))}
-                                              </select>
-
-                                              <input
-                                                type="text"
-                                                className="input input-compact vc-mono-input"
-                                                aria-label="自定义输入模型名"
-                                                placeholder="自定义输入模型名（如 deepseek-v4-flash）"
-                                                value={m.model}
-                                                onChange={(e) =>
-                                                  handlePatchModel(m.id, { model: e.target.value })
-                                                }
-                                              />
+                                          {isLocalDir ? (
+                                            <div className="field-group">
+                                              <label className="field-label">模型文件夹路径</label>
+                                              <div className="action-row" style={{ alignItems: 'center' }}>
+                                                <input
+                                                  type="text"
+                                                  className="input input-compact vc-mono-input"
+                                                  style={{ flex: 1 }}
+                                                  aria-label="本机模型文件夹路径"
+                                                  placeholder="本机模型文件夹绝对路径"
+                                                  value={m.model}
+                                                  onChange={(e) => {
+                                                    const nextPath = e.target.value;
+                                                    handlePatchModel(m.id, {
+                                                      model: nextPath,
+                                                      name: folderDisplayName(nextPath, m.name),
+                                                    });
+                                                  }}
+                                                />
+                                                <button
+                                                  type="button"
+                                                  className="btn btn-compact"
+                                                  disabled={pickingFolder}
+                                                  onClick={() => void handlePickLocalModelFolder(vendor.uid, m.id)}
+                                                >
+                                                  <FolderOpen size={13} aria-hidden="true" />
+                                                  <span>更换文件夹</span>
+                                                </button>
+                                              </div>
                                             </div>
-                                          </div>
+                                          ) : (
+                                            /* 模型名：左下拉快选预设/已拉取模型 + 右自由输入任意自定义模型名 */
+                                            <div className="field-group">
+                                              <label className="field-label">模型</label>
+                                              <div className="vc-two-col">
+                                                <select
+                                                  className="select select-compact"
+                                                  aria-label="从预设模型快选"
+                                                  value={presetIds.includes(m.model) ? m.model : ''}
+                                                  onChange={(e) => {
+                                                    if (!e.target.value) return;
+                                                    const picked = e.target.value;
+                                                    handlePatchModel(m.id, {
+                                                      model: picked,
+                                                      kind: guessModelKindById(picked),
+                                                    });
+                                                  }}
+                                                >
+                                                  <option value="">-- 从预设 / 已拉取列表选择 --</option>
+                                                  {presetIds.map((pid) => (
+                                                    <option key={pid} value={pid}>
+                                                      {pid}
+                                                    </option>
+                                                  ))}
+                                                </select>
+
+                                                <input
+                                                  type="text"
+                                                  className="input input-compact vc-mono-input"
+                                                  aria-label="自定义输入模型名"
+                                                  placeholder="自定义输入模型名（如 deepseek-v4-flash）"
+                                                  value={m.model}
+                                                  onChange={(e) =>
+                                                    handlePatchModel(m.id, { model: e.target.value })
+                                                  }
+                                                />
+                                              </div>
+                                            </div>
+                                          )}
+
+                                          {isTranslationOnlyModelId(m.model) ? (
+                                            <p className="mc-translate-hint">
+                                              专用翻译模型：仅支持翻译接口（input.target_lang 等参数），不能作为对话模型用于简历分析、模拟面试等阶段。
+                                            </p>
+                                          ) : null}
 
                                           {/* 模型类型：5 选 1（带图标，切换后下方高级参数联动切换） */}
                                           <div className="field-group">
@@ -1486,31 +1796,33 @@ export function ModelConfigModal({
                                             </div>
                                           </div>
 
-                                          {/* 高级参数折叠面板（按模型类型渲染专属 API 参数） */}
-                                          <div className="vc-adv-box">
-                                            <button
-                                              type="button"
-                                              className="vc-adv-toggle"
-                                              aria-expanded={isAdvOpen}
-                                              onClick={() =>
-                                                setExpandedAdvByModel((prev) => ({
-                                                  ...prev,
-                                                  [m.id]: !isAdvOpen,
-                                                }))
-                                              }
-                                            >
-                                              <span>高级参数（{PROFILE_KIND_LABEL[m.kind]}专属配置）</span>
-                                              {isAdvOpen ? (
-                                                <ChevronUp size={14} />
-                                              ) : (
-                                                <ChevronDown size={14} />
-                                              )}
-                                            </button>
+                                          {/* 高级参数折叠面板（仅对后端已接入的模型类型渲染） */}
+                                          {m.kind === 'chat' || m.kind === 'vision' || m.kind === 'embedding' ? (
+                                            <div className="vc-adv-box">
+                                              <button
+                                                type="button"
+                                                className="vc-adv-toggle"
+                                                aria-expanded={isAdvOpen}
+                                                onClick={() =>
+                                                  setExpandedAdvByModel((prev) => ({
+                                                    ...prev,
+                                                    [m.id]: !isAdvOpen,
+                                                  }))
+                                                }
+                                              >
+                                                <span>高级参数（{PROFILE_KIND_LABEL[m.kind]}专属配置）</span>
+                                                {isAdvOpen ? (
+                                                  <ChevronUp size={14} />
+                                                ) : (
+                                                  <ChevronDown size={14} />
+                                                )}
+                                              </button>
 
-                                            {isAdvOpen ? (
-                                              <div className="vc-adv-body">{renderAdvancedParams(m)}</div>
-                                            ) : null}
-                                          </div>
+                                              {isAdvOpen ? (
+                                                <div className="vc-adv-body">{renderAdvancedParams(m)}</div>
+                                              ) : null}
+                                            </div>
+                                          ) : null}
                                         </div>
                                       ) : null}
                                     </div>
@@ -1572,7 +1884,11 @@ export function ModelConfigModal({
                         {meta.key === 'default'
                           ? '未配置'
                           : defaultProfile?.model
-                            ? `跟随全局默认 (${defaultProfile.model})`
+                            ? `跟随全局默认 (${
+                                isLocalFolderUrl(defaultProfile.baseUrl)
+                                  ? folderDisplayName(defaultProfile.model, defaultProfile.name)
+                                  : defaultProfile.model
+                              })`
                             : '未配置'}
                       </option>
                       {vendors.map((v) => {
@@ -1580,11 +1896,13 @@ export function ModelConfigModal({
                           (p) => p.vendorId === v.uid && p.model.trim().length > 0,
                         );
                         if (!vModels.length) return null;
+                        const isLocalVendor = isLocalFolderUrl(v.baseUrl);
                         return (
                           <optgroup key={v.uid} label={v.name}>
                             {vModels.map((m) => (
                               <option key={m.id} value={m.id}>
-                                {m.model} [{PROFILE_KIND_LABEL[m.kind]}]
+                                {isLocalVendor ? folderDisplayName(m.model, m.name) : m.model} [
+                                {PROFILE_KIND_LABEL[m.kind]}]
                               </option>
                             ))}
                           </optgroup>
@@ -1594,6 +1912,49 @@ export function ModelConfigModal({
                   </div>
                 );
               })}
+
+              {embedStats ? (
+                <div className="model-bind-row" style={{ marginTop: 'var(--space-xs)' }}>
+                  <div className="model-bind-identity">
+                    <span className="mc-kind-badge is-embedding">
+                      <KindIcon kind="embedding" />
+                      <span>向量索引</span>
+                    </span>
+                    <span className="meta-mono">
+                      八股 {embedStats.bagu.ready}/{embedStats.bagu.total} · 模范切片 {embedStats.exemplars.ready}/
+                      {embedStats.exemplars.total}
+                      {embedStats.dims.length > 0 ? ` · ${embedStats.dims.join('/')}维` : ''}
+                    </span>
+                  </div>
+                  <div className="action-row" style={{ justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-primary"
+                      disabled={embedSyncing || embedStats.pending === 0}
+                      onClick={() => void handleSyncKnowledgeEmbeddings(false)}
+                    >
+                      <span>
+                        {embedSyncing
+                          ? '向量化中…'
+                          : embedStats.pending > 0
+                            ? `统一向量化（待处理 ${embedStats.pending}）`
+                            : '已全部向量化'}
+                      </span>
+                    </button>
+                    {embedStats.ready > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-compact btn-ghost"
+                        disabled={embedSyncing}
+                        title="更换不同维度的向量模型后重新计算全部向量"
+                        onClick={() => void handleSyncKnowledgeEmbeddings(true)}
+                      >
+                        <span>全部重算</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
             </div>
           )}
         </div>

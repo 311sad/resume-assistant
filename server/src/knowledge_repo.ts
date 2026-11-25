@@ -144,13 +144,155 @@ export function createKnowledgeRepo(db: Db): KnowledgePort {
     },
 
     async setBaguEmbedding(clientId, id, vector, dim) {
-      // 只允许改自己租户的行：公共种子行的向量由离线脚本以 client_id='public' 身份写入
       await db.exec(
         `UPDATE knowledge_bagu_chunks
             SET embedding_json = $3::jsonb, embedding_dim = $4, updated_at = NOW()
           WHERE id = $1 AND client_id = $2 AND is_deleted = false`,
         [id, clientId, JSON.stringify(vector), dim],
       );
+    },
+    async setBaguEmbeddingsBatch(items) {
+      if (items.length === 0) return;
+      const ids = items.map((x) => x.id);
+      const clientIds = items.map((x) => x.clientId);
+      const vectors = items.map((x) => JSON.stringify(x.vector));
+      const dims = items.map((x) => x.dim);
+      await db.exec(
+        `UPDATE knowledge_bagu_chunks AS t
+            SET embedding_json = v.vec::jsonb,
+                embedding_dim = v.dim,
+                updated_at = NOW()
+           FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int[]) AS v(id, client_id, vec, dim)
+          WHERE t.id = v.id AND t.client_id = v.client_id AND t.is_deleted = false`,
+        [ids, clientIds, vectors, dims],
+      );
+    },
+    async listBaguPendingEmbedding(clientId, force, options) {
+      const wherePending = force
+        ? ''
+        : 'AND (embedding_json IS NULL OR embedding_dim IS NULL OR embedding_dim <= 0)';
+      const params: unknown[] = [clientId];
+      let whereAfter = '';
+      if (options?.afterId) {
+        params.push(options.afterId);
+        whereAfter = `AND id > $${params.length}`;
+      }
+      let limitClause = '';
+      if (typeof options?.limit === 'number' && options.limit > 0) {
+        params.push(Math.floor(options.limit));
+        limitClause = `LIMIT $${params.length}`;
+      }
+      const rows = await db.query(
+        `SELECT ${BAGU_COLUMNS}
+           FROM knowledge_bagu_chunks
+          WHERE client_id IN ('public', $1)
+            AND is_deleted = false
+            ${wherePending}
+            ${whereAfter}
+          ORDER BY id ASC
+          ${limitClause}`,
+        params,
+      );
+      return asRows<BaguChunkRow>(rows);
+    },
+    async listExemplarPendingEmbedding(clientId, force, options) {
+      const wherePending = force
+        ? ''
+        : 'AND (embedding_json IS NULL OR embedding_dim IS NULL OR embedding_dim <= 0)';
+      const params: unknown[] = [clientId];
+      let whereAfter = '';
+      if (options?.afterId) {
+        params.push(options.afterId);
+        whereAfter = `AND id > $${params.length}`;
+      }
+      let limitClause = '';
+      if (typeof options?.limit === 'number' && options.limit > 0) {
+        params.push(Math.floor(options.limit));
+        limitClause = `LIMIT $${params.length}`;
+      }
+      const rows = await db.query(
+        `SELECT ${EXEMPLAR_COLUMNS}
+           FROM knowledge_exemplar_chunks
+          WHERE client_id IN ('public', $1)
+            AND is_deleted = false
+            AND section_type <> 'full_resume'
+            ${wherePending}
+            ${whereAfter}
+          ORDER BY id ASC
+          ${limitClause}`,
+        params,
+      );
+      return asRows<ExemplarChunkRow>(rows);
+    },
+    async setExemplarEmbedding(clientId, id, vector, dim) {
+      await db.exec(
+        `UPDATE knowledge_exemplar_chunks
+            SET embedding_json = $3::jsonb, embedding_dim = $4, updated_at = NOW()
+          WHERE id = $1 AND client_id = $2 AND is_deleted = false`,
+        [id, clientId, JSON.stringify(vector), dim],
+      );
+    },
+    async setExemplarEmbeddingsBatch(items) {
+      if (items.length === 0) return;
+      const ids = items.map((x) => x.id);
+      const clientIds = items.map((x) => x.clientId);
+      const vectors = items.map((x) => JSON.stringify(x.vector));
+      const dims = items.map((x) => x.dim);
+      await db.exec(
+        `UPDATE knowledge_exemplar_chunks AS t
+            SET embedding_json = v.vec::jsonb,
+                embedding_dim = v.dim,
+                updated_at = NOW()
+           FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int[]) AS v(id, client_id, vec, dim)
+          WHERE t.id = v.id AND t.client_id = v.client_id AND t.is_deleted = false`,
+        [ids, clientIds, vectors, dims],
+      );
+    },
+    async embeddingStats(clientId) {
+      const [baguStat, exemplarStat, dimsRows] = await Promise.all([
+        db.query<{ total: number; ready: number }>(
+          `SELECT count(*)::int AS total,
+                  count(*) FILTER (WHERE embedding_json IS NOT NULL AND COALESCE(embedding_dim, 0) > 0)::int AS ready
+             FROM knowledge_bagu_chunks
+            WHERE client_id IN ('public', $1) AND is_deleted = false`,
+          [clientId],
+        ),
+        db.query<{ total: number; ready: number }>(
+          `SELECT count(*)::int AS total,
+                  count(*) FILTER (WHERE embedding_json IS NOT NULL AND COALESCE(embedding_dim, 0) > 0)::int AS ready
+             FROM knowledge_exemplar_chunks
+            WHERE client_id IN ('public', $1) AND is_deleted = false AND section_type <> 'full_resume'`,
+          [clientId],
+        ),
+        db.query<{ dim: number }>(
+          `SELECT DISTINCT embedding_dim::int AS dim
+             FROM (
+               SELECT embedding_dim FROM knowledge_bagu_chunks
+                WHERE client_id IN ('public', $1) AND is_deleted = false AND COALESCE(embedding_dim, 0) > 0
+               UNION
+               SELECT embedding_dim FROM knowledge_exemplar_chunks
+                WHERE client_id IN ('public', $1) AND is_deleted = false AND section_type <> 'full_resume' AND COALESCE(embedding_dim, 0) > 0
+             ) t
+            ORDER BY dim`,
+          [clientId],
+        ),
+      ]);
+      const baguTotal = Number(baguStat[0]?.total ?? 0);
+      const baguReady = Number(baguStat[0]?.ready ?? 0);
+      const exemplarTotal = Number(exemplarStat[0]?.total ?? 0);
+      const exemplarReady = Number(exemplarStat[0]?.ready ?? 0);
+      return {
+        bagu: { total: baguTotal, ready: baguReady, pending: Math.max(0, baguTotal - baguReady) },
+        exemplars: {
+          total: exemplarTotal,
+          ready: exemplarReady,
+          pending: Math.max(0, exemplarTotal - exemplarReady),
+        },
+        total: baguTotal + exemplarTotal,
+        ready: baguReady + exemplarReady,
+        pending: Math.max(0, baguTotal - baguReady) + Math.max(0, exemplarTotal - exemplarReady),
+        dims: dimsRows.map((r) => Number(r.dim)).filter((d) => d > 0),
+      };
     },
 
     async insertExemplarChunks(rows) {

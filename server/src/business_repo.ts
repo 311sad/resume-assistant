@@ -186,6 +186,38 @@ export function createResumeRepo(db: Db): ResumePort {
       );
       return rows.length > 0;
     },
+    async softDeleteVersion(clientId, resumeId, versionId) {
+      return db.tx(async (client) => {
+        const activeRows = await client.query(
+          `SELECT id, version_no FROM resume_versions
+            WHERE resume_id = $1 AND client_id = $2 AND is_deleted = false
+            ORDER BY version_no ASC`,
+          [resumeId, clientId],
+        );
+        const list = activeRows.rows as Array<{ id: string; version_no: number }>;
+        if (!list.some((v) => v.id === versionId)) {
+          return { deleted: false, reason: 'not_found' as const };
+        }
+        if (list.length <= 1) {
+          return { deleted: false, reason: 'last_version' as const };
+        }
+        await client.query(
+          `UPDATE resume_versions SET is_deleted = true, updated_at = NOW()
+            WHERE id = $1 AND resume_id = $2 AND client_id = $3 AND is_deleted = false`,
+          [versionId, resumeId, clientId],
+        );
+        const remaining = list.filter((v) => v.id !== versionId);
+        const nextCurrentVersionId = remaining[remaining.length - 1]?.id ?? null;
+        await client.query(
+          `UPDATE resumes
+              SET current_version_id = CASE WHEN current_version_id = $3 THEN $4 ELSE current_version_id END,
+                  updated_at = NOW()
+            WHERE id = $1 AND client_id = $2 AND is_deleted = false`,
+          [resumeId, clientId, versionId, nextCurrentVersionId],
+        );
+        return { deleted: true, nextCurrentVersionId };
+      });
+    },
     async updateVersion(clientId, resumeId, versionId, patch) {
       const sets: string[] = ['updated_at = NOW()'];
       const params: unknown[] = [versionId, resumeId, clientId];
@@ -258,14 +290,25 @@ export function createInterviewRepo(db: Db): InterviewPort {
       };
     },
     async hasActiveStrictSession(clientId) {
+      // 考场锁定以用户最新的未删除面试会话为准，避免历史遗留/中途弃考的旧会话导致 AI 助手永久被锁
       const rows = await db.query(
-        `SELECT id FROM interview_sessions WHERE client_id = $1 AND mode = 'strict' AND status = 'in_progress' AND is_deleted = false LIMIT 1`,
+        `SELECT id, mode, status FROM interview_sessions
+         WHERE client_id = $1 AND is_deleted = false
+         ORDER BY created_at DESC LIMIT 1`,
         [clientId],
       );
-      return rows.length > 0;
+      if (rows.length === 0) return false;
+      const latest = rows[0] as { mode?: string; status?: string };
+      return latest.mode === 'strict' && latest.status === 'in_progress';
     },
     async createSessionWithQuestions(session, questions) {
       return db.tx(async (client) => {
+        // 新建会话时，自动将该用户之前未交卷的旧进行中会话标记为 abandoned，杜绝幽灵会话
+        await client.query(
+          `UPDATE interview_sessions SET status = 'abandoned', updated_at = NOW()
+           WHERE client_id = $1 AND status = 'in_progress' AND is_deleted = false`,
+          [session.client_id],
+        );
         const s = await client.query(
           `INSERT INTO interview_sessions
              (id, client_id, resume_version_id, jd_id, target_jd_text, skill_id, skill_ids_json, mode, analysis_mode, job_role, total_questions, max_followups, status, overall_score, eval_summary_json)
@@ -338,6 +381,7 @@ export function createInterviewRepo(db: Db): InterviewPort {
       };
       if (patch.prepared !== undefined) push('prepared', patch.prepared);
       if (patch.main_question_text !== undefined) push('main_question_text', patch.main_question_text);
+      if (patch.source_trace_json !== undefined) push('source_trace_json', patch.source_trace_json, true);
       if (patch.bound_bagu_chunk_id !== undefined) push('bound_bagu_chunk_id', patch.bound_bagu_chunk_id);
       if (patch.followup_count !== undefined) push('followup_count', patch.followup_count);
       if (patch.pending_action !== undefined) push('pending_action', patch.pending_action);

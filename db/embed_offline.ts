@@ -36,22 +36,22 @@ if (dryRun || pending.length === 0) {
   process.exit(0);
 }
 
-const baseUrl = (process.env.LLM_BASE_URL ?? '').trim().replace(/\/+$/, '');
-const apiKey = (process.env.LLM_API_KEY ?? '').trim();
+const baseUrl = (process.env.LLM_EMBEDDING_BASE_URL ?? process.env.LLM_BASE_URL ?? '').trim().replace(/\/+$/, '');
+const apiKey = (process.env.LLM_EMBEDDING_API_KEY ?? process.env.LLM_API_KEY ?? '').trim();
 const model = (process.env.LLM_MODEL_EMBEDDING ?? '').trim();
+const isLocalHttp = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|192\.168\.|10\.)/i.test(baseUrl);
 
-if (!baseUrl || !apiKey || !model) {
-  console.error('[embed_offline] 缺少环境变量：请配置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL_EMBEDDING 后重试');
+if (!baseUrl || !model || (!apiKey && !isLocalHttp)) {
+  console.error('[embed_offline] 缺少环境变量：请配置 LLM_BASE_URL（或 LLM_EMBEDDING_BASE_URL）、LLM_MODEL_EMBEDDING 及远程 API 所需的 LLM_API_KEY 后重试');
   process.exit(1);
 }
 
 async function fetchBatchEmbeddings(inputs: string[]): Promise<number[][]> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   const res = await fetch(`${baseUrl}/embeddings`, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-    },
+    headers,
     body: JSON.stringify({ model, input: inputs }),
   });
   if (!res.ok) {

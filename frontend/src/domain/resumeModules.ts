@@ -330,11 +330,24 @@ export function hasEntryContent(entry: ResumeEntry): boolean {
 }
 
 /** 将 bulletList 字段拆为非空子点数组 */
+/** 视觉 OCR 常把原文的项目符号（●、⚪、▪ 等）当正文转写，统一剥掉，只保留一层 Markdown 圆点 */
+const LEADING_BULLET_GLYPHS = /^[\s\uFE0F]*[-*•·●○◉◦▪▫‣∙⚪⚫🔹🔸🔵▶▸►→✓✔]+[\s\uFE0F]*/;
+
+export function stripLeadingBullet(raw: string): string {
+  let out = (raw ?? '').trim();
+  for (let i = 0; i < 4; i += 1) {
+    const next = out.replace(LEADING_BULLET_GLYPHS, '');
+    if (next === out) break;
+    out = next;
+  }
+  return out.trim();
+}
+
 export function parseBulletItems(raw: string | undefined): string[] {
   if (!raw) return [];
   return raw
     .split('\n')
-    .map((l) => l.replace(/^[-•*]\s*/, '').trim())
+    .map((l) => stripLeadingBullet(l))
     .filter(Boolean);
 }
 
@@ -505,8 +518,8 @@ export function renderResumeContentMd(modules: ResumeModules): string {
       if (state.moduleKey === 'summary') {
         lines.push(content);
       } else {
-        for (const l of content.split('\n').map((x) => x.trim()).filter(Boolean)) {
-          lines.push(l.startsWith('-') ? l : `- ${l}`);
+        for (const l of content.split('\n').map((x) => stripLeadingBullet(x)).filter(Boolean)) {
+          lines.push(`- ${l}`);
         }
       }
     }
@@ -674,7 +687,7 @@ export function parseMarkdownToModules(md: string): ResumeModules {
           entry.fields.label = kv[0];
           entry.fields.value = kv[1];
         } else {
-          entry.fields.value = t.replace(/^[-*]\s*/, '');
+          entry.fields.value = stripLeadingBullet(t);
         }
         pushEntry('basic_info', entry);
       }
@@ -702,7 +715,7 @@ export function parseMarkdownToModules(md: string): ResumeModules {
           entry.fields.items = kv[1];
         } else {
           entry.fields.group = '';
-          entry.fields.items = t.replace(/^[-*]\s*/, '');
+          entry.fields.items = stripLeadingBullet(t);
         }
         pushEntry('skills', entry);
       }
@@ -737,7 +750,7 @@ export function parseMarkdownToModules(md: string): ResumeModules {
               current.fields.major = current.fields.major || kv[1];
             }
           } else {
-            current.fields.major = current.fields.major || t.replace(/^[-*]\s*/, '');
+            current.fields.major = current.fields.major || stripLeadingBullet(t);
           }
           continue;
         }
@@ -773,7 +786,7 @@ export function parseMarkdownToModules(md: string): ResumeModules {
         else if (kv && /岗位|职责|角色/.test(kv[0])) current.fields.role = kv[1];
         else if (kv && /时间/.test(kv[0])) current.fields.period = kv[1];
         else {
-          const item = t.replace(/^[-*]\s*/, '');
+          const item = stripLeadingBullet(t);
           current.fields.highlights = current.fields.highlights ? `${current.fields.highlights}\n${item}` : item;
         }
       }
@@ -796,7 +809,7 @@ export function parseMarkdownToModules(md: string): ResumeModules {
           continue;
         }
         if (!current) current = createEntry('project');
-        const cleanLine = t.replace(/^[-*]\s*/, '');
+        const cleanLine = stripLeadingBullet(t);
         if (/角色[：:].+技术栈[：:]/.test(cleanLine)) {
           const [p1, p2] = cleanLine.split(/\s*[|｜]\s*/);
           const kv1 = p1 ? splitKeyValue(p1) : null;
@@ -821,7 +834,7 @@ export function parseMarkdownToModules(md: string): ResumeModules {
 
     // pool / extras / 未知模块（直接存内容，不丢信息）
     const targetKey = key ?? makeCustomModuleKey(heading || '附加信息');
-    const contentLines = body.map((l) => l.trim().replace(/^[-*]\s*/, '')).filter(Boolean);
+    const contentLines = body.map((l) => stripLeadingBullet(l)).filter(Boolean);
     for (const item of contentLines) {
       const entry = createEntry(targetKey);
       entry.fields.content = item;
@@ -841,6 +854,11 @@ export function parseMarkdownToModules(md: string): ResumeModules {
     const entry = createEntry('extras');
     entry.fields.content = md.trim();
     moduleState(modules, 'extras').entries.push(entry);
+  }
+
+  // 导入解析没有内容的模块（如附加信息 / 自我评价）不默认展示，避免编辑器出现空卡片
+  for (const state of modules.modules) {
+    if (state.moduleKey !== 'basic_info' && !state.entries.some(hasEntryContent)) state.enabled = false;
   }
 
   return normalizeModules(modules);

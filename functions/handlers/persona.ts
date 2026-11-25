@@ -3,7 +3,7 @@
  * 写入走 op_id 幂等，重复提交同一份画像只回放首次结果。
  */
 
-import { ApiError, readBodyObject, readOpId, requireString } from '../_shared/http.ts';
+import { ApiError, readBodyObject, readOpId } from '../_shared/http.ts';
 import { deterministicOpId, runIdempotent } from '../_shared/ops.ts';
 import type { PersonaRow } from '../services.ts';
 import type { HandlerCtx } from '../context.ts';
@@ -11,7 +11,7 @@ import type { HandlerCtx } from '../context.ts';
 const STAGES = ['日常实习', '暑期实习', '校招正式批'] as const;
 
 export const DEFAULT_PERSONA = {
-  targetRole: 'AI Agent 开发',
+  targetRole: '',
   stage: '日常实习',
   backgroundNote: '',
   extraTags: [] as string[],
@@ -36,7 +36,8 @@ export async function getPersona(ctx: HandlerCtx): Promise<unknown> {
 
 export async function putPersona(ctx: HandlerCtx): Promise<unknown> {
   const body = readBodyObject(ctx.req.body);
-  const targetRole = requireString(body.targetRole ?? body.target_role, 'targetRole');
+  const rawRole = body.targetRole ?? body.target_role;
+  const targetRole = typeof rawRole === 'string' ? rawRole.trim() : '';
   const stageRaw = String(body.stage ?? DEFAULT_PERSONA.stage).trim();
   if (!STAGES.includes(stageRaw as (typeof STAGES)[number])) {
     throw new ApiError('VALIDATION_FAILED', `stage 只允许 ${STAGES.join(' | ')}，收到 ${stageRaw}`, {

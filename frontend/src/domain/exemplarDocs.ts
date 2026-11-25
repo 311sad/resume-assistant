@@ -1,4 +1,5 @@
 import { ExemplarChunk, ExemplarDocument } from '../types';
+import { desensitizeMarkdown } from './pii';
 import { getModuleDef, hasEntryContent, parseMarkdownToModules, renderResumeContentMd } from './resumeModules';
 
 export const FULL_RESUME_SECTION = 'full_resume';
@@ -26,6 +27,16 @@ export function belongsToExemplarDoc(chunk: ExemplarChunk, docId: string): boole
  * 1. 保存一条 `full_resume` 原文记录用于知识库整份展示；
  * 2. 仅抽取其中的「项目经历」「实习/工作经历」条目作为消费切片，供诊断 RAG 召回。
  */
+function extractExemplarMetaTags(fullMd: string, jobRole: string): string[] {
+  const tags: string[] = [];
+  const roleTrim = jobRole.trim();
+  if (roleTrim) tags.push(roleTrim);
+  const intentMatch = fullMd.match(/(?:求职意向|求职方向|目标岗位)\s*[：:]\s*([^\n|｜]+)/);
+  const intent = intentMatch?.[1]?.trim().slice(0, 40) ?? '';
+  if (intent && !tags.includes(intent)) tags.push(intent);
+  return tags;
+}
+
 export function buildExemplarImportRows(input: {
   markdown: string;
   docTitle: string;
@@ -38,7 +49,8 @@ export function buildExemplarImportRows(input: {
   allRows: ExemplarChunk[];
 } {
   const docId = input.docId ?? `exdoc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const fullMd = input.markdown.trim();
+  const fullMd = desensitizeMarkdown(input.markdown.trim(), { maskHeadingName: true }).text;
+  const metaTags = extractExemplarMetaTags(fullMd, input.jobRole);
   const fullRow: ExemplarChunk = {
     id: docId,
     docTitle: input.docTitle,
@@ -46,7 +58,7 @@ export function buildExemplarImportRows(input: {
     moduleKey: FULL_RESUME_SECTION,
     moduleLabel: '整份简历',
     contentMd: fullMd,
-    tags: [],
+    tags: metaTags,
     isEnabled: true,
     isPublic: false,
   };
@@ -67,7 +79,7 @@ export function buildExemplarImportRows(input: {
           moduleKey: state.moduleKey,
           moduleLabel: getModuleDef(state.moduleKey).label,
           contentMd: rendered.slice(0, 4000),
-          tags: [],
+          tags: metaTags,
           isEnabled: true,
           isPublic: false,
         };

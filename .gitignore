@@ -9,3 +9,10 @@ Thumbs.db
 _backup_frontend_mock/
 .hallmark/
 server/.storage/
+__pycache__/
+*.pyc
+test/
+sites-probe/
+vernier-pilot/
+.OfferSpec.qoder.site
+测试清单1.md

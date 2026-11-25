@@ -5,7 +5,7 @@
  */
 
 import type { ApiRequest, UploadedFile } from './_shared/http.ts';
-import type { Dispatcher } from './index.ts';
+import type { Dispatcher } from './dispatch.ts';
 
 const ALLOWED_METHODS = new Set<ApiRequest['method']>(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
 
@@ -28,7 +28,13 @@ export function createWebHandler(
 
     const url = new URL(request.url);
     let path = url.pathname;
-    if (path.startsWith(apiPrefix)) path = path.slice(apiPrefix.length) || '/';
+    if (path.startsWith(apiPrefix)) {
+      path = path.slice(apiPrefix.length) || '/';
+    } else {
+      // Qoder Sites 网关路径形如 /functions/v1/app-d<hash>/api/v1/...，按后缀定位统一入口
+      const at = path.indexOf(apiPrefix);
+      if (at >= 0) path = path.slice(at + apiPrefix.length) || '/';
+    }
 
     const headers: Record<string, string> = {};
     request.headers.forEach((value, key) => {

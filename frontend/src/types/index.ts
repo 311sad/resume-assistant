@@ -132,6 +132,29 @@ export interface VersionAnalysisSnapshot {
   globalSummary?: string[];
 }
 
+export type AnalysisStepStatus = 'pending' | 'running' | 'done' | 'error' | 'skipped';
+
+export interface AnalysisStepItem {
+  id: string;
+  kind: 'sync' | 'recall' | 'global' | 'section';
+  label: string;
+  status: AnalysisStepStatus;
+  startedAt?: number;
+  durationMs?: number;
+  detail?: string;
+  moduleKey?: string;
+  itemId?: string;
+  suggestionCount?: number;
+}
+
+export interface AnalysisProgressState {
+  running: boolean;
+  cancelled: boolean;
+  versionId: string;
+  steps: AnalysisStepItem[];
+  pendingVectorsNotice?: string;
+}
+
 export interface ResumeDocument {
   id: string;
   title: string;
@@ -154,6 +177,8 @@ export interface FieldPatch {
   fieldLabel: string;
   originalValue: string;
   suggestedValue: string;
+  /** 若针对 bulletList（如 highlights）的单条子点，记录 0-based 子点索引，采纳时仅精准替换该子点 */
+  bulletIndex?: number;
 }
 
 export interface ExemplarRef {
@@ -196,6 +221,9 @@ export interface ExemplarChunk {
   tags: string[];
   isEnabled: boolean;
   isPublic: boolean;
+  /** 是否已完成向量化，false 表示当前仅为纯文本记录 */
+  embeddingReady?: boolean;
+  embeddingDim?: number | null;
 }
 
 export interface ExemplarDocument {
@@ -236,6 +264,8 @@ export interface InterviewSkill {
   styleTone: string;
   followupRules: string[];
   hotTopics: string[];
+  /** 面经提炼出的示范出题/追问实例（便于模拟面试参考出题） */
+  questionExamples?: string[];
   rawExcerpt: string;
 }
 
@@ -250,8 +280,9 @@ export interface BaguChunk {
   /** 出处定位，形如 'AI_Agent_高频八股精选_2026.md#q12' */
   sourceDoc: string;
   storageKey: string | null;
-  /** 向量是否已离线回填，false 时检索退化为纯 BM25 */
+  /** 向量是否已完成回填，false 时仅作为纯文本记录，检索退化为纯 BM25 */
   embeddingReady: boolean;
+  embeddingDim?: number | null;
 }
 
 /** 目标 JD 作为独立资产，由用户自行引入 */
@@ -280,10 +311,14 @@ export interface InterviewSession {
   resumeVersionId: string;
   jdId: string | null;
   skillIds: string[];
-  /** 出题来源：按提炼 Skill 结合个人项目出题 | 按面经集原题练习 */
+  /** 出题来源：按提炼 Skill 结合个人项目出题 | 按单篇面经原题练习 */
   sourceMode: InterviewSourceMode;
+  /** 原题练习所属面经集（仅作出处，面经集本身只用于提炼 Skill） */
   collectionId?: string | null;
   collectionName?: string;
+  /** 原题练习的具体面经 */
+  postId?: string | null;
+  postTitle?: string;
   mode: InterviewMode;
   analysisMode: AnalysisMode;
   jobRole: string;
@@ -303,6 +338,18 @@ export interface InterviewRecord {
 
 export type QuestionType = 'project' | 'bagu';
 
+export type QuestionStyle = 'project_blend' | 'bagu_scenario' | 'direct_original';
+
+export interface LinkedBaguEvalItem {
+  chunkId: string;
+  title: string;
+  category: string;
+  sourceDoc?: string;
+  focusAngle?: string;
+  mastered?: boolean;
+  note?: string;
+}
+
 export interface QATurn {
   id: string;
   role: 'interviewer' | 'candidate';
@@ -320,6 +367,8 @@ export interface QuestionEvalResult {
   standardAnswerMd: string;
   baguSourceQuote: string;
   recommendMistake: boolean;
+  questionStyle?: QuestionStyle;
+  linkedBaguTopics?: LinkedBaguEvalItem[];
 }
 
 export interface InterviewQuestionItem {
@@ -333,6 +382,7 @@ export interface InterviewQuestionItem {
     resumeSection: string;
     jdRequirement: string;
     skillTopic: string;
+    questionStyle?: QuestionStyle;
   };
   boundBaguChunkId: string;
   followupCount: number;
@@ -371,12 +421,57 @@ export interface MistakeItem {
   createdAt: string;
 }
 
+export interface CopilotToolTrace {
+  id: string;
+  name: string;
+  label: string;
+  status: 'running' | 'done' | 'error';
+  startedAt: number;
+  durationMs?: number;
+  result?: string;
+}
+
+export interface CopilotResumeDiffProposal {
+  id: string;
+  resumeId: string;
+  moduleKey: ResumeModuleKey;
+  moduleLabel: string;
+  itemId: string;
+  itemTitle: string;
+  fieldKey: string;
+  fieldLabel: string;
+  bulletIndex?: number;
+  originalValue: string;
+  suggestedValue: string;
+  reason: string;
+  status: 'pending' | 'accepted' | 'edited' | 'rejected';
+  editedValue?: string;
+}
+
 export interface CopilotMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   quote?: string;
   actionLabel?: string;
+  /** 助手本次调用的真实工具清单 */
+  toolsUsed?: string[];
+  /** 本次回复触发的工具调用轨迹（含耗时与返回结果） */
+  toolTraces?: CopilotToolTrace[];
+  /** 助手发起的简历正文修改 Diff 提案（由用户逐条或批量决定是否采纳） */
+  diffProposals?: CopilotResumeDiffProposal[];
   /** 实战模式服务端锁态回执 */
   locked?: boolean;
+  /** 回答仍在逐字返回中：助手气泡据此显示光标并禁用「一键填入」等终态操作 */
+  streaming?: boolean;
+}
+
+export interface CopilotSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: CopilotMessage[];
+  /** 当前会话最近一轮/进行中的工具调用轨迹（供顶部子胶囊展示） */
+  toolTraces: CopilotToolTrace[];
 }

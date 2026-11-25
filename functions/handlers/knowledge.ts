@@ -8,9 +8,10 @@
  * - 写操作全部经 op_id 先插后执行，重复导入同一份文档只回放不重算。
  */
 
-import { chunkBaguMarkdown } from '../_shared/bagu_chunker.ts';
+import { buildBaguIndexText, chunkBaguMarkdown } from '../_shared/bagu_chunker.ts';
 import { clearIndexCache, filterByJobRole, searchHybrid, type HybridDoc } from '../_shared/hybrid_rag.ts';
 import { deterministicOpId, runIdempotent } from '../_shared/ops.ts';
+import { desensitizeText } from '../_shared/pii.ts';
 import { buildSkillDistillPrompt, extractJsonObject } from '../_shared/prompts.ts';
 import {
   ApiError,
@@ -51,6 +52,7 @@ function toExemplarView(row: ExemplarChunkRow): Record<string, unknown> {
     storageKey: row.storage_key,
     isEnabled: row.is_enabled,
     isPublic: row.client_id === 'public',
+    embeddingDim: row.embedding_dim,
     embeddingReady: Array.isArray(row.embedding_json) && (row.embedding_json?.length ?? 0) > 0,
   };
 }
@@ -72,6 +74,7 @@ function toSkillView(row: InterviewSkillRow): Record<string, unknown> {
     styleTone: typeof cfg.styleTone === 'string' ? cfg.styleTone : '',
     followupRules: Array.isArray(cfg.followupRules) ? cfg.followupRules : [],
     hotTopics: Array.isArray(cfg.hotTopics) ? cfg.hotTopics : [],
+    questionExamples: Array.isArray(cfg.questionExamples) ? cfg.questionExamples : [],
     rawExcerpt: row.raw_content_md.slice(0, 1200),
     rawContentMd: row.raw_content_md,
     skillConfig: row.skill_config_json,
@@ -143,7 +146,7 @@ export async function searchBagu(ctx: HandlerCtx): Promise<unknown> {
     });
   }
 
-  const withEmbeddings = ctx.llm.mode === 'real';
+  const withEmbeddings = ctx.llm.canEmbed();
   const rows = await ctx.services.knowledge.listBaguForSearch({
     clientId: ctx.clientId,
     jobRole,
@@ -155,9 +158,13 @@ export async function searchBagu(ctx: HandlerCtx): Promise<unknown> {
   let queryEmbedding: number[] | null = null;
   let embeddingNote: string | null = null;
   if (withEmbeddings) {
-    const embed = await ctx.llm.embed({ inputs: [query] });
-    if (embed.vectors && embed.vectors.length > 0) queryEmbedding = embed.vectors[0];
-    else embeddingNote = 'Embedding 槽位未配置或返回空向量，本次为纯 BM25 检索';
+    try {
+      const embed = await ctx.llm.embed({ inputs: [query] });
+      if (embed.vectors && embed.vectors.length > 0) queryEmbedding = embed.vectors[0];
+      else embeddingNote = 'Embedding 槽位未配置或返回空向量，本次为纯 BM25 检索';
+    } catch (err) {
+      embeddingNote = `向量查询降级为纯 BM25：${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   // 缓存键必须携带 clientId，防止不同工作区的私有八股在进程内缓存串租户
@@ -289,7 +296,8 @@ export async function importExemplars(ctx: HandlerCtx): Promise<unknown> {
     const docTitle = requireString(item.doc_title ?? item.docTitle, 'doc_title');
     const jobRole = requireString(item.job_role ?? item.jobRole, 'job_role');
     const sectionType = requireString(item.section_type ?? item.moduleKey, 'section_type');
-    const contentMd = requireString(item.content_md ?? item.contentMd, 'content_md');
+    const rawContentMd = requireString(item.content_md ?? item.contentMd, 'content_md');
+    const contentMd = desensitizeText(rawContentMd, { maskHeadingName: true }).text;
     const tags = Array.isArray(item.tags)
       ? item.tags.filter((t): t is string => typeof t === 'string')
       : [];
@@ -321,6 +329,7 @@ export async function importExemplars(ctx: HandlerCtx): Promise<unknown> {
     { client_id: ctx.clientId, op_id: opId, kind: 'exemplar.import' },
     async () => {
       const written = await ctx.services.knowledge.insertExemplarChunks(rows);
+      clearIndexCache(`ex:${ctx.clientId}:`);
       return { op_id: opId, written, items: rows.map(toExemplarView) };
     },
   );
@@ -337,6 +346,7 @@ export async function toggleExemplar(ctx: HandlerCtx): Promise<unknown> {
   if (!updated) {
     throw new ApiError('NOT_FOUND', `模范切片 ${ctx.req.params.id} 不存在或属于公共只读种子，不可修改`);
   }
+  clearIndexCache(`ex:${ctx.clientId}:`);
   return { item: toExemplarView(updated) };
 }
 
@@ -345,6 +355,7 @@ export async function deleteExemplar(ctx: HandlerCtx): Promise<unknown> {
   if (!deleted) {
     throw new ApiError('NOT_FOUND', `模范切片 ${ctx.req.params.id} 不存在或属于公共只读种子，不可删除`);
   }
+  clearIndexCache(`ex:${ctx.clientId}:`);
   return { deleted: true, id: ctx.req.params.id };
 }
 
@@ -475,6 +486,9 @@ export async function distillSkill(ctx: HandlerCtx): Promise<unknown> {
   const hotTopics = Array.isArray(parsed.hotTopics)
     ? parsed.hotTopics.map((t) => String(t).trim()).filter(Boolean).slice(0, 10)
     : [];
+  const questionExamples = Array.isArray(parsed.questionExamples)
+    ? parsed.questionExamples.map((e) => String(e).trim()).filter(Boolean).slice(0, 6)
+    : [];
 
   return {
     skill: {
@@ -483,9 +497,177 @@ export async function distillSkill(ctx: HandlerCtx): Promise<unknown> {
       styleTone,
       followupRules,
       hotTopics,
+      questionExamples,
     },
     engine: res.engine,
     model: res.model,
+  };
+}
+
+export async function getEmbeddingsStatus(ctx: HandlerCtx): Promise<unknown> {
+  const stats = await ctx.services.knowledge.embeddingStats(ctx.clientId);
+  const resolved = ctx.llm.resolve('embedding');
+  return {
+    ...stats,
+    embeddingReadyForSync: ctx.llm.canEmbed(),
+    configuredModel: resolved.model || '',
+    configuredBaseUrl: resolved.baseUrl || '',
+  };
+}
+
+/** 连接向量模型后，统一将所有待向量化的文本切片（八股 + 模范简历切片）批量向量化落库 */
+export async function syncEmbeddings(ctx: HandlerCtx): Promise<unknown> {
+  if (!ctx.llm.canEmbed()) {
+    throw new ApiError(
+      'LLM_CONFIG_INVALID',
+      '尚未连接可用的向量模型（Embedding）：请先在「模型配置」中绑定本地或云端向量模型后再执行统一向量化',
+      { status: 400 },
+    );
+  }
+
+  const body = readBodyObject(ctx.req.body);
+  const force = body.force === true;
+  const scope = body.scope === 'bagu' || body.scope === 'exemplars' ? body.scope : 'all';
+  const rawLimit = Number(body.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 0;
+  const afterBaguId = typeof body.afterBaguId === 'string' && body.afterBaguId.trim() ? body.afterBaguId.trim() : undefined;
+  const afterExemplarId =
+    typeof body.afterExemplarId === 'string' && body.afterExemplarId.trim() ? body.afterExemplarId.trim() : undefined;
+  const batchSize = 32;
+
+  let pendingBagu =
+    scope === 'all' || scope === 'bagu'
+      ? await ctx.services.knowledge.listBaguPendingEmbedding(ctx.clientId, force, {
+          limit: limit > 0 ? limit + 1 : undefined,
+          afterId: afterBaguId,
+        })
+      : [];
+
+  let hasMoreBagu = false;
+  if (limit > 0 && pendingBagu.length > limit) {
+    pendingBagu = pendingBagu.slice(0, limit);
+    hasMoreBagu = true;
+  }
+
+  const remainingForExemplars = limit > 0 ? Math.max(0, limit - pendingBagu.length) : 0;
+  let pendingExemplars =
+    (scope === 'all' || scope === 'exemplars') && (limit === 0 || remainingForExemplars > 0)
+      ? await ctx.services.knowledge.listExemplarPendingEmbedding(ctx.clientId, force, {
+          limit: limit > 0 ? remainingForExemplars + 1 : undefined,
+          afterId: afterExemplarId,
+        })
+      : [];
+
+  let hasMoreExemplars = false;
+  if (limit > 0 && pendingExemplars.length > remainingForExemplars) {
+    pendingExemplars = pendingExemplars.slice(0, remainingForExemplars);
+    hasMoreExemplars = true;
+  }
+
+  // 若本轮刚好把八股最后一批消费完且 scope === 'all'，仍需检查是否还有未向量化的模范切片
+  let hasMore = hasMoreBagu || hasMoreExemplars;
+  if (limit > 0 && !hasMore && scope === 'all' && remainingForExemplars === 0) {
+    const peekEx = await ctx.services.knowledge.listExemplarPendingEmbedding(ctx.clientId, force, {
+      limit: 1,
+      afterId: afterExemplarId,
+    });
+    if (peekEx.length > 0) hasMore = true;
+  }
+
+  let processedBagu = 0;
+  let processedExemplars = 0;
+  let lastDim = 0;
+  let usedEngine = '';
+  let usedModel = '';
+
+  for (let i = 0; i < pendingBagu.length; i += batchSize) {
+    const batch = pendingBagu.slice(i, i + batchSize);
+    const inputs = batch.map((row) =>
+      buildBaguIndexText({
+        title: row.title,
+        content_md: row.content_md,
+        category: row.category,
+      }).slice(0, 2000),
+    );
+    const embedRes = await ctx.llm.embed({ inputs, timeoutMs: 180_000 });
+    if (!embedRes.vectors || embedRes.vectors.length !== batch.length) {
+      throw new ApiError('LLM_UPSTREAM_ERROR', '向量模型返回空结果或条数不匹配，统一向量化中断', { status: 502 });
+    }
+    usedEngine = embedRes.engine;
+    usedModel = embedRes.model;
+    const batchUpdates = batch.map((row, j) => {
+      const vec = embedRes.vectors![j];
+      lastDim = vec.length;
+      return { clientId: row.client_id, id: row.id, vector: vec, dim: vec.length };
+    });
+    if (ctx.services.knowledge.setBaguEmbeddingsBatch) {
+      await ctx.services.knowledge.setBaguEmbeddingsBatch(batchUpdates);
+    } else {
+      for (const item of batchUpdates) {
+        await ctx.services.knowledge.setBaguEmbedding(item.clientId, item.id, item.vector, item.dim);
+      }
+    }
+    processedBagu += batch.length;
+  }
+
+  for (let i = 0; i < pendingExemplars.length; i += batchSize) {
+    const batch = pendingExemplars.slice(i, i + batchSize);
+    const inputs = batch.map((row) =>
+      [
+        row.doc_title,
+        row.job_role ? `岗位：${row.job_role}` : '',
+        `模块：${row.section_type}`,
+        row.tags_json?.length ? `标签：${row.tags_json.join('、')}` : '',
+        row.content_md,
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 2000),
+    );
+    const embedRes = await ctx.llm.embed({ inputs, timeoutMs: 180_000 });
+    if (!embedRes.vectors || embedRes.vectors.length !== batch.length) {
+      throw new ApiError('LLM_UPSTREAM_ERROR', '向量模型返回空结果或条数不匹配，模范切片向量化中断', { status: 502 });
+    }
+    usedEngine = embedRes.engine;
+    usedModel = embedRes.model;
+    const batchUpdates = batch.map((row, j) => {
+      const vec = embedRes.vectors![j];
+      lastDim = vec.length;
+      return { clientId: row.client_id, id: row.id, vector: vec, dim: vec.length };
+    });
+    if (ctx.services.knowledge.setExemplarEmbeddingsBatch) {
+      await ctx.services.knowledge.setExemplarEmbeddingsBatch(batchUpdates);
+    } else {
+      for (const item of batchUpdates) {
+        await ctx.services.knowledge.setExemplarEmbedding(item.clientId, item.id, item.vector, item.dim);
+      }
+    }
+    processedExemplars += batch.length;
+  }
+
+  if (processedBagu > 0 || processedExemplars > 0) {
+    clearIndexCache();
+  }
+
+  const nextCursor = {
+    baguId: pendingBagu.length > 0 ? pendingBagu[pendingBagu.length - 1].id : afterBaguId,
+    exemplarId: pendingExemplars.length > 0 ? pendingExemplars[pendingExemplars.length - 1].id : afterExemplarId,
+  };
+
+  const stats = await ctx.services.knowledge.embeddingStats(ctx.clientId);
+  return {
+    ok: true,
+    force,
+    scope,
+    processedBagu,
+    processedExemplars,
+    processedTotal: processedBagu + processedExemplars,
+    hasMore,
+    nextCursor,
+    dim: lastDim || stats.dims[0] || 0,
+    engine: usedEngine || 'unknown',
+    model: usedModel || ctx.llm.resolve('embedding').model,
+    stats,
   };
 }
 

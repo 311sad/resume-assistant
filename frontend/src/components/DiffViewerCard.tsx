@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { Check, Pencil, RotateCcw, X } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { fieldDiffView, inlineRow, type DiffChunk } from '../domain/diff';
-import { normalizePlaceholders } from '../domain/resumeModules';
+import { normalizePlaceholders, parseBulletItems } from '../domain/resumeModules';
 import { DiffSuggestion } from '../types';
 
 interface DiffViewerCardProps {
@@ -17,6 +19,10 @@ interface DiffViewerCardProps {
   draftFieldKey?: string;
   /** 当前版本该条目的真实字段值，已决策条目再次微调时以此为初值 */
   currentValues?: Record<string, string>;
+  /** 折叠亮点行展开后的内嵌态：模块与条目名已由外层给出，这里只保留决策控件 */
+  embedded?: boolean;
+  /** 项目/实习子卡片已统一展示模范切片与面试风险时，隐藏单条亮点内部的重复区块 */
+  hideEntryContext?: boolean;
 }
 
 function MarkedText({ text }: { text: string }) {
@@ -66,18 +72,21 @@ function FieldDiffBlock({ original, suggested }: { original: string; suggested: 
   if (view.mode === 'lines') {
     const rows: Array<{ text: string; kind: DiffChunk['kind'] }> = [];
     for (const chunk of view.chunks) {
-      for (const line of chunk.text.replace(/\n$/, '').split('\n')) rows.push({ text: line, kind: chunk.kind });
+      if (chunk.kind === 'same') continue;
+      for (const line of chunk.text.replace(/\n$/, '').split('\n')) {
+        if (line.trim()) rows.push({ text: line, kind: chunk.kind });
+      }
     }
     return (
       <div className="diff-block">
         {rows.map((row, i) => (
           <div
             key={i}
-            className={`diff-row ${row.kind === 'del' ? 'is-del' : row.kind === 'add' ? 'is-add' : ''}`}
+            className={`diff-row ${row.kind === 'del' ? 'is-del' : 'is-add'}`}
           >
-            <span className="diff-sign">{row.kind === 'del' ? '-' : row.kind === 'add' ? '+' : ' '}</span>
+            <span className="diff-sign">{row.kind === 'del' ? '-' : '+'}</span>
             <span>
-              <MarkedText text={row.text || ' '} />
+              <MarkedText text={row.text || ' '} />
             </span>
           </div>
         ))}
@@ -103,13 +112,22 @@ export function DiffViewerCard({
   assistantDraft,
   draftFieldKey,
   currentValues,
+  embedded,
+  hideEntryContext,
 }: DiffViewerCardProps) {
   const [editing, setEditing] = useState(false);
   const resolved = suggestion.status !== 'pending';
   const [drafts, setDrafts] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
     for (const patch of suggestion.fieldPatches) {
-      const live = resolved ? currentValues?.[patch.fieldKey] : undefined;
+      let live: string | undefined;
+      if (resolved && currentValues?.[patch.fieldKey] !== undefined) {
+        if (typeof patch.bulletIndex === 'number' && patch.bulletIndex >= 0) {
+          live = parseBulletItems(currentValues[patch.fieldKey])[patch.bulletIndex];
+        } else {
+          live = currentValues[patch.fieldKey];
+        }
+      }
       init[patch.fieldKey] = live ?? patch.suggestedValue;
     }
     if (!resolved && suggestion.editedValues) Object.assign(init, suggestion.editedValues);
@@ -130,33 +148,37 @@ export function DiffViewerCard({
       onMouseEnter={() => onHoverTarget?.(suggestion.itemId)}
       onMouseLeave={() => onHoverTarget?.(null)}
     >
-      <div className="diff-entry-top">
-        <div className="toolbar-group">
-          <span className="diff-section-name">
-            {suggestion.moduleLabel} / {suggestion.itemTitle || '未命名条目'}
-          </span>
-          <span className="meta-mono">
-            定位 {suggestion.moduleKey} · {suggestion.itemId}
-          </span>
+      {!embedded || suggestion.status !== 'pending' ? (
+        <div className="diff-entry-top">
+          {!embedded ? (
+            <div className="toolbar-group">
+              <span className="diff-section-name">
+                {suggestion.moduleLabel} / {suggestion.itemTitle || '未命名条目'}
+              </span>
+              <span className="meta-mono">
+                定位 {suggestion.moduleKey} · {suggestion.itemId}
+              </span>
+            </div>
+          ) : null}
+          {suggestion.status === 'accepted' ? <span className="chip chip-success">已采纳</span> : null}
+          {suggestion.status === 'edited' ? <span className="chip chip-success">微调后采纳</span> : null}
+          {suggestion.status === 'rejected' ? <span className="chip">已拒绝</span> : null}
+          {resolved && suggestion.status !== 'rejected' ? (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setEditing((v) => !v)}
+              aria-expanded={editing}
+            >
+              <RotateCcw size={13} aria-hidden="true" />
+              <span>{editing ? '收起' : '再次微调'}</span>
+            </button>
+          ) : null}
+          {!embedded && resolved === false && useExemplarRag && suggestion.exemplarRefs.length ? (
+            <span className="chip chip-accent">参考：{suggestion.exemplarRefs[0].title}</span>
+          ) : null}
         </div>
-        {suggestion.status === 'accepted' ? <span className="chip chip-success">已采纳</span> : null}
-        {suggestion.status === 'edited' ? <span className="chip chip-success">微调后采纳</span> : null}
-        {suggestion.status === 'rejected' ? <span className="chip">已拒绝</span> : null}
-        {resolved && suggestion.status !== 'rejected' ? (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setEditing((v) => !v)}
-            aria-expanded={editing}
-          >
-            <RotateCcw size={13} aria-hidden="true" />
-            <span>{editing ? '收起' : '再次微调'}</span>
-          </button>
-        ) : null}
-        {!resolved && useExemplarRag && suggestion.exemplarRefs.length ? (
-          <span className="chip chip-accent">参考：{suggestion.exemplarRefs[0].title}</span>
-        ) : null}
-      </div>
+      ) : null}
 
       {suggestion.fieldPatches.length === 0 ? (
         <div className="kv-line">
@@ -198,19 +220,21 @@ export function DiffViewerCard({
         </div>
       ) : null}
 
-      {useExemplarRag && suggestion.exemplarRefs.length ? (
+      {!hideEntryContext && useExemplarRag && suggestion.exemplarRefs.length ? (
         <div className="trace-grid">
           {suggestion.exemplarRefs.map((ref) => (
             <div key={ref.id} className="trace-block">
-              <span className="kv-key">模范切片 {ref.id}</span>
+              <span className="kv-key">模范切片</span>
               <p className="meta-mono">{ref.title}</p>
-              <p>{ref.excerpt}</p>
+              <div className="trace-md">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{ref.excerpt}</ReactMarkdown>
+              </div>
             </div>
           ))}
         </div>
       ) : null}
 
-      {suggestion.riskWarnings.length ? (
+      {!hideEntryContext && suggestion.riskWarnings.length ? (
         <div className="risk-banner">
           <span className="kv-key">面试风险</span>
           <span>{suggestion.riskWarnings.join(' ')}</span>
