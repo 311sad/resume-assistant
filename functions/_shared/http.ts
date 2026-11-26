@@ -93,7 +93,9 @@ export function toErrorBody(err: unknown): { status: number; body: ApiErrorBody 
           ? 'RATE_LIMITED'
           : err.code === 'LLM_CONFIG_INVALID'
             ? 'LLM_CONFIG_INVALID'
-            : 'LLM_UPSTREAM_ERROR';
+            : err.code === 'VALIDATION_FAILED'
+              ? 'VALIDATION_FAILED'
+              : 'LLM_UPSTREAM_ERROR';
     return { status: err.status, body: { error: { code, message: err.message, retryable: err.retryable } } };
   }
   const message = err instanceof Error ? err.message : String(err);

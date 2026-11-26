@@ -16,6 +16,8 @@ export type LlmStage =
   | 'interviewer'
   | 'evaluator'
   | 'copilot'
+  | 'tts'
+  | 'asr'
   | 'embedding';
 
 export const LLM_STAGES: LlmStage[] = [
@@ -25,8 +27,13 @@ export const LLM_STAGES: LlmStage[] = [
   'interviewer',
   'evaluator',
   'copilot',
+  'tts',
+  'asr',
   'embedding',
 ];
+
+export type VoiceFormat = 'mp3' | 'wav' | 'pcm' | 'opus';
+export type AsrLanguage = 'auto' | 'zh' | 'en';
 
 export interface StageSlot {
   baseUrl?: string;
@@ -42,6 +49,12 @@ export interface StageSlot {
     visionDetail?: 'auto' | 'high' | 'low';
     embedDim?: string | number;
     embedNorm?: boolean;
+    ttsVoice?: string;
+    ttsSpeed?: number;
+    ttsStyle?: string;
+    ttsFormat?: VoiceFormat;
+    asrLang?: AsrLanguage;
+    asrTimestamps?: boolean;
   };
 }
 
@@ -132,6 +145,172 @@ export interface EmbedRequest {
   stage?: LlmStage;
   inputs: string[];
   timeoutMs?: number;
+}
+
+export interface SpeakRequest {
+  stage?: 'tts';
+  /** 待朗读文本（已由调用方去除 Markdown 标记），建议 ≤ 600 字 */
+  text: string;
+  /** 覆盖模型配置中的音色；缺省用槽位参数 */
+  voice?: string;
+  /** 覆盖语速 0.5–2；缺省用槽位参数 */
+  speed?: number;
+  format?: VoiceFormat;
+  /** 风格指令（OpenAI gpt-4o-mini-tts 等支持），仅 OpenAI 兼容路径下发 */
+  style?: string;
+  timeoutMs?: number;
+}
+
+export interface SpeakResponse {
+  audio: Uint8Array;
+  contentType: string;
+  model: string;
+  /** dashscope_native 时语速由客户端 playbackRate 生效 */
+  engine: 'openai_compatible' | 'dashscope_native';
+}
+
+export interface TranscribeRequest {
+  stage?: 'asr';
+  audio: Uint8Array;
+  filename: string;
+  contentType: string;
+  language?: AsrLanguage;
+  timestamps?: boolean;
+  timeoutMs?: number;
+}
+
+export interface TranscribeResponse {
+  text: string;
+  model: string;
+  engine: 'openai_compatible' | 'dashscope_chat' | 'dashscope_native';
+}
+
+/** 百炼 TTS（qwen3-tts / qwen-audio-tts / cosyvoice）走 DashScope 原生合成接口（返回音频 URL），而非 OpenAI 兼容 /audio/speech */
+export function isDashScopeNativeTts(baseUrl: string, model: string): boolean {
+  if (!/qwen3?-tts|qwen-tts|qwen[\w.\-]*audio[\w.\-]*tts|cosyvoice/i.test(model)) return false;
+  return isDashScopeHost(baseUrl);
+}
+
+/** qwen-audio-3.x-tts / cosyvoice v3+ 走 SpeechSynthesizer；qwen3-tts-flash 走 multimodal-generation */
+export function usesDashScopeSpeechSynthesizer(model: string): boolean {
+  return /qwen[\w.\-]*audio[\w.\-]*tts|cosyvoice/i.test(model);
+}
+
+export function dashScopeTtsEndpoint(baseUrl: string, model = ''): string {
+  if (usesDashScopeSpeechSynthesizer(model)) {
+    try {
+      return `${new URL(baseUrl).origin}/api/v1/services/audio/tts/SpeechSynthesizer`;
+    } catch {
+      return `${trimSlash(baseUrl)}/api/v1/services/audio/tts/SpeechSynthesizer`;
+    }
+  }
+  return dashScopeGenerationEndpoint(baseUrl);
+}
+
+const OPENAI_TTS_VOICES = new Set(['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer']);
+const QWEN3_TTS_VOICES = new Set(['cherry', 'serena', 'ethan', 'dylan', 'jada', 'sunny']);
+
+/** 各合成接口音色不通用：没填或填了别家预设时回落到该接口的默认音色，避免上游 400 */
+export function normalizeDashScopeTtsVoice(model: string, voice: string): string {
+  const v = (voice ?? '').trim();
+  if (usesDashScopeSpeechSynthesizer(model)) {
+    if (!v || OPENAI_TTS_VOICES.has(v.toLowerCase()) || QWEN3_TTS_VOICES.has(v.toLowerCase())) {
+      return 'longanhuan_v3';
+    }
+    return v;
+  }
+  if (!v || OPENAI_TTS_VOICES.has(v.toLowerCase())) return 'Cherry';
+  return v;
+}
+
+/** 原生 TTS 404 常见于模型名已下线/拼错（如 qwen-tts）或域名不匹配（业务空间模型要求私有域名） */
+export function dashScopeTtsNotFoundMessage(model: string, endpoint: string, detail?: string): string {
+  return `百炼语音合成返回 404（${endpoint}${detail ? `，上游：${detail}` : ''}）：请确认模型名可用——Qwen3-TTS 为 qwen3-tts-flash（共享域名即可）；qwen-audio-3.1-tts-flash / cosyvoice-v3-flash 等需使用业务空间域名（{WorkspaceId}.cn-beijing.maas.aliyuncs.com）；qwen-tts、cosyvoice-v1/v2 已下线，不能再用（当前填写：${model}）`;
+}
+
+export function dashScopeGenerationEndpoint(baseUrl: string): string {
+  try {
+    return `${new URL(baseUrl).origin}/api/v1/services/aigc/multimodal-generation/generation`;
+  } catch {
+    return `${trimSlash(baseUrl)}/api/v1/services/aigc/multimodal-generation/generation`;
+  }
+}
+
+export function isDashScopeHost(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return /(^|\.)dashscope(-intl)?\.aliyuncs\.com$/.test(host) || /\.maas\.aliyuncs\.com$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 百炼千问 ASR（qwen3-asr-flash 等）没有 /audio/transcriptions 路由，
+ * 走兼容层 /chat/completions 的 input_audio 消息体；自托管 vLLM 的同名模型则仍用标准转写接口。
+ */
+export function isDashScopeQwenAsr(baseUrl: string, model: string): boolean {
+  if (!/qwen.*asr/i.test(model)) return false;
+  return isDashScopeHost(baseUrl);
+}
+
+/** qwen-audio-3.x-asr-flash（非实时）走 DashScope 原生 multimodal-generation HTTP 接口，不支持 OpenAI 兼容层 */
+export function isDashScopeNativeAudioAsr(baseUrl: string, model: string): boolean {
+  if (!/qwen[\w.\-]*audio[\w.\-]*asr/i.test(model)) return false;
+  return isDashScopeHost(baseUrl);
+}
+
+/** 实时/流式语音模型只提供 WebSocket/WebRTC 推流，无法用于录音后一次性转写或整段文本合成 */
+export function isRealtimeOnlyVoiceModel(model: string): boolean {
+  return /realtime|streaming/i.test(model) || /audio[\w.\-]*live/i.test(model);
+}
+
+/** *-filetrans 是百炼异步长音频转写（提交任务后轮询结果文件），不适合同步语音输入 */
+export function isAsyncFiletransAsr(model: string): boolean {
+  return /filetrans/i.test(model);
+}
+
+export function asyncFiletransUnsupportedMessage(model: string): string {
+  return `${model} 是异步长音频转写模型（先提交任务、再轮询下载结果），而本应用的语音输入需要同步返回文本；请改用 qwen-audio-3.1-asr-flash 或 qwen3-asr-flash`;
+}
+
+export function realtimeVoiceUnsupportedMessage(kind: 'tts' | 'asr', model: string): string {
+  return kind === 'asr'
+    ? `${model} 是实时/流式语音模型，只支持 WebSocket/WebRTC 推流，而本应用的语音输入是「录音结束后一次性转写」，无法直接使用；请改填非实时模型，如 qwen3-asr-flash 或 qwen-audio-3.1-asr-flash`
+    : `${model} 是实时/流式语音模型，只支持 WebSocket 推流，而本应用的朗读是「整段文本一次性合成」，无法直接使用；请改填非实时模型，如 qwen3-tts-flash 或 qwen-audio-3.1-tts-flash`;
+}
+
+export function dashScopeBypassedAudioEndpoint(kind: 'tts' | 'asr', model: string): string {
+  return kind === 'tts'
+    ? `上游没有 /audio/speech 接口（${model} 不是 OpenAI 兼容 TTS）；百炼请改用 qwen3-tts-flash，或 qwen-audio-3.1-tts-flash / cosyvoice-v3-flash（需业务空间域名），也可改为支持该端点的自托管 TTS 服务`
+    : `上游没有 /audio/transcriptions 接口（${model} 可能只支持厂商原生识别）；百炼请改用 qwen3-asr-flash / qwen-audio-3.1-asr-flash，或改为支持该端点的自托管 ASR 服务`;
+}
+
+function audioFormatFromContentType(contentType?: string, filename?: string): string {
+  const ct = (contentType ?? '').split(';')[0].trim().toLowerCase();
+  const byMime: Record<string, string> = {
+    'audio/webm': 'webm',
+    'audio/ogg': 'ogg',
+    'audio/mp4': 'mp4',
+    'audio/m4a': 'm4a',
+    'audio/x-m4a': 'm4a',
+    'audio/mpeg': 'mp3',
+    'audio/mp3': 'mp3',
+    'audio/wav': 'wav',
+    'audio/wave': 'wav',
+    'audio/x-wav': 'wav',
+    'audio/opus': 'opus',
+    'audio/flac': 'flac',
+    'audio/x-flac': 'flac',
+    'audio/aac': 'aac',
+    'audio/amr': 'amr',
+  };
+  if (byMime[ct]) return byMime[ct];
+  const ext = (filename ?? '').split('.').pop()?.toLowerCase();
+  if (ext && /^[a-z0-9]{2,5}$/.test(ext)) return ext;
+  const subtype = ct.split('/')[1];
+  if (subtype && /^[a-z0-9.+-]{2,10}$/.test(subtype)) return subtype.split('+')[0];
+  return 'wav';
 }
 
 export const LOCAL_SENTENCE_TRANSFORMERS_URL = 'local://sentence-transformers';
@@ -230,7 +409,7 @@ export interface EmbedResponse {
   model: string;
 }
 
-export type LlmErrorCode = 'LLM_TIMEOUT' | 'RATE_LIMITED' | 'LLM_CONFIG_INVALID' | 'LLM_UPSTREAM_ERROR';
+export type LlmErrorCode = 'LLM_TIMEOUT' | 'RATE_LIMITED' | 'LLM_CONFIG_INVALID' | 'LLM_UPSTREAM_ERROR' | 'VALIDATION_FAILED';
 
 export class LlmError extends Error {
   readonly status: number;
@@ -271,6 +450,10 @@ export interface LlmRouter {
   /** 真 SSE 流式对话：使用模式直连上游 stream=true 实时吐字，展示模式按短片模拟 */
   chatStream(req: ChatRequest): AsyncIterable<string>;
   embed(req: EmbedRequest): Promise<EmbedResponse>;
+  /** 语音合成：OpenAI 兼容 /audio/speech，百炼 Qwen-TTS 走原生接口并回拉音频 */
+  speak(req: SpeakRequest): Promise<SpeakResponse>;
+  /** 语音识别：OpenAI 兼容 /audio/transcriptions multipart */
+  transcribe(req: TranscribeRequest): Promise<TranscribeResponse>;
   /** 供 /models/status 回报每个槽位的生效配置与 Key 来源 */
   status(): ResolvedStage[];
 }
@@ -375,6 +558,13 @@ export function createLlmRouter(
       overridden: Boolean(slot?.enabledOverride),
       ...(visionDetail ? { visionDetail } : {}),
     };
+  };
+
+  /** 读取当前生效槽位的高级参数（未独立覆盖时跟随全局默认） */
+  const stageParams = (stage: LlmStage): NonNullable<StageSlot['params']> => {
+    const slot = clientConfig[stage];
+    const useSlot = stage === 'default' || slot?.enabledOverride === true;
+    return (useSlot ? slot?.params : undefined) ?? clientConfig.default?.params ?? {};
   };
 
   const post = async (url: string, apiKey: string, body: unknown, timeoutMs: number) => {
@@ -783,6 +973,352 @@ export function createLlmRouter(
         model: reportedModel,
       };
     },
+    async speak(req) {
+      const stage: LlmStage = 'tts';
+      const resolved = resolve(stage);
+      if (!canRunStageReal(stage)) {
+        throw new LlmError(
+          'LLM_CONFIG_INVALID',
+          '未就绪的语音合成模型：请在「模型配置 → 业务阶段」为「语音合成」绑定 TTS 模型与密钥',
+          { status: 400 },
+        );
+      }
+      guardDefaultKeyRate(resolved);
+      const params = stageParams(stage);
+      const text = req.text.trim();
+      if (!text) throw new LlmError('VALIDATION_FAILED', '语音合成文本为空', { status: 400 });
+      const voice = (req.voice ?? params.ttsVoice ?? '').trim() || 'alloy';
+      const speedRaw = req.speed ?? params.ttsSpeed;
+      const speed = Number.isFinite(Number(speedRaw)) ? Math.min(2, Math.max(0.5, Number(speedRaw))) : 1;
+      const format: VoiceFormat = req.format ?? params.ttsFormat ?? 'mp3';
+      const style = (req.style ?? params.ttsStyle ?? '').trim();
+      const key = clientKeyFor(stage, clientConfig, env, resolved);
+      const timeoutMs = Math.min(req.timeoutMs ?? env.requestTimeoutMs, 55_000);
+      if (isRealtimeOnlyVoiceModel(resolved.model)) {
+        throw new LlmError('VALIDATION_FAILED', realtimeVoiceUnsupportedMessage('tts', resolved.model), {
+          status: 400,
+        });
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        if (isDashScopeNativeTts(resolved.baseUrl, resolved.model)) {
+          const ttsEndpoint = dashScopeTtsEndpoint(resolved.baseUrl, resolved.model);
+          const nativeVoice = normalizeDashScopeTtsVoice(resolved.model, voice);
+          const nativeInput = usesDashScopeSpeechSynthesizer(resolved.model)
+            ? { text, voice: nativeVoice, format, sample_rate: 24000 }
+            : { text, voice: nativeVoice };
+          if (!usesDashScopeSpeechSynthesizer(resolved.model) && text.length > 600) {
+            throw new LlmError(
+              'VALIDATION_FAILED',
+              `qwen3-tts-flash 单次合成上限 600 字（当前 ${text.length} 字），请缩短文本或分段朗读；需要更长文本可改用 qwen-audio-3.1-tts-flash`,
+              { status: 400 },
+            );
+          }
+          const res = await fetch(ttsEndpoint, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(key ? { authorization: `Bearer ${key}` } : {}),
+            },
+            body: JSON.stringify({ model: resolved.model, input: nativeInput }),
+            signal: controller.signal,
+          });
+          if (res.status === 429) {
+            throw new LlmError('RATE_LIMITED', '语音合成上游限流', { status: 429, retryable: true });
+          }
+          if (!res.ok) {
+            const detail = (await res.text().catch(() => '')).slice(0, 300);
+            if (res.status === 404) {
+              throw new LlmError(
+                'VALIDATION_FAILED',
+                dashScopeTtsNotFoundMessage(resolved.model, ttsEndpoint, detail),
+                { status: 400 },
+              );
+            }
+            throw new LlmError('LLM_UPSTREAM_ERROR', `百炼语音合成返回 ${res.status}：${detail}`, {
+              status: 502,
+              retryable: res.status >= 500,
+            });
+          }
+          const json = (await res.json().catch(() => null)) as {
+            output?: { audio?: { url?: string } };
+            message?: string;
+          } | null;
+          const audioUrl = json?.output?.audio?.url;
+          if (!audioUrl) {
+            const detail = JSON.stringify(json ?? {}).slice(0, 200);
+            throw new LlmError('LLM_UPSTREAM_ERROR', `百炼语音合成未返回音频地址：${detail}`, { status: 502 });
+          }
+          const audioRes = await fetch(audioUrl, { signal: controller.signal });
+          if (!audioRes.ok) {
+            throw new LlmError('LLM_UPSTREAM_ERROR', `合成音频下载失败（HTTP ${audioRes.status}）`, {
+              status: 502,
+              retryable: true,
+            });
+          }
+          const audio = new Uint8Array(await audioRes.arrayBuffer());
+          if (audio.length === 0) {
+            throw new LlmError('LLM_UPSTREAM_ERROR', '语音合成返回空音频', { status: 502, retryable: true });
+          }
+          return {
+            audio,
+            contentType: inferAudioContentType(audioRes.headers.get('content-type'), format),
+            model: resolved.model,
+            engine: 'dashscope_native',
+          };
+        }
+
+        const endpoint = `${trimSlash(resolved.baseUrl)}/audio/speech`;
+        const payload: Record<string, unknown> = {
+          model: resolved.model,
+          input: text,
+          voice,
+          speed,
+          response_format: format,
+        };
+        if (style) payload.instructions = style;
+        const send = () =>
+          fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(key ? { authorization: `Bearer ${key}` } : {}),
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+        let res = await send();
+        if (res.status === 400 && style) {
+          const detail = await res.text().catch(() => '');
+          if (/instruction/i.test(detail)) {
+            delete payload.instructions;
+            res = await send();
+          } else {
+            throw new LlmError('LLM_UPSTREAM_ERROR', `语音合成返回 400：${detail.slice(0, 300)}`, { status: 502 });
+          }
+        }
+        if (res.status === 429) {
+          throw new LlmError('RATE_LIMITED', '语音合成上游限流', { status: 429, retryable: true });
+        }
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          if (res.status === 404) {
+            throw new LlmError(
+              'VALIDATION_FAILED',
+              `语音合成接口返回 404：${dashScopeBypassedAudioEndpoint('tts', resolved.model)}（${endpoint}）`,
+              { status: 400 },
+            );
+          }
+          throw new LlmError('LLM_UPSTREAM_ERROR', `语音合成返回 ${res.status}：${detail}`, {
+            status: 502,
+            retryable: res.status >= 500,
+          });
+        }
+        const audio = new Uint8Array(await res.arrayBuffer());
+        if (audio.length === 0) {
+          throw new LlmError('LLM_UPSTREAM_ERROR', '语音合成返回空音频', { status: 502, retryable: true });
+        }
+        return {
+          audio,
+          contentType: inferAudioContentType(res.headers.get('content-type'), format),
+          model: resolved.model,
+          engine: 'openai_compatible',
+        };
+      } catch (err) {
+        if (err instanceof LlmError) throw err;
+        if ((err as Error)?.name === 'AbortError') {
+          throw new LlmError('LLM_TIMEOUT', `语音合成超过 ${timeoutMs}ms 未返回`, { status: 504 });
+        }
+        throw new LlmError('LLM_UPSTREAM_ERROR', `语音合成失败：${(err as Error)?.message ?? String(err)}`, {
+          status: 502,
+          retryable: true,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async transcribe(req) {
+      const stage: LlmStage = 'asr';
+      const resolved = resolve(stage);
+      if (!canRunStageReal(stage)) {
+        throw new LlmError(
+          'LLM_CONFIG_INVALID',
+          '未就绪的语音识别模型：请在「模型配置 → 业务阶段」为「语音识别」绑定 OpenAI 兼容 ASR 模型与密钥',
+          { status: 400 },
+        );
+      }
+      guardDefaultKeyRate(resolved);
+      const params = stageParams(stage);
+      if (req.audio.length === 0) throw new LlmError('VALIDATION_FAILED', '音频为空，无法识别', { status: 400 });
+      const language: AsrLanguage = req.language ?? params.asrLang ?? 'auto';
+      const timestamps = req.timestamps ?? params.asrTimestamps === true;
+      const key = clientKeyFor(stage, clientConfig, env, resolved);
+      const timeoutMs = Math.min(req.timeoutMs ?? env.requestTimeoutMs, 55_000);
+      if (isRealtimeOnlyVoiceModel(resolved.model) || isAsyncFiletransAsr(resolved.model)) {
+        const message = isRealtimeOnlyVoiceModel(resolved.model)
+          ? realtimeVoiceUnsupportedMessage('asr', resolved.model)
+          : asyncFiletransUnsupportedMessage(resolved.model);
+        throw new LlmError('VALIDATION_FAILED', message, { status: 400 });
+      }
+      const dashScopeNative = isDashScopeNativeAudioAsr(resolved.baseUrl, resolved.model);
+      const dashScopeChat = !dashScopeNative && isDashScopeQwenAsr(resolved.baseUrl, resolved.model);
+      const endpoint = dashScopeNative
+        ? dashScopeGenerationEndpoint(resolved.baseUrl)
+        : dashScopeChat
+          ? `${trimSlash(resolved.baseUrl)}/chat/completions`
+          : `${trimSlash(resolved.baseUrl)}/audio/transcriptions`;
+      const authHeaders: Record<string, string> = key ? { authorization: `Bearer ${key}` } : {};
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const send = (verbose: boolean): Promise<Response> => {
+          if (dashScopeNative) {
+            const audioData = `data:${req.contentType || 'audio/webm'};base64,${bytesToBase64(req.audio)}`;
+            return fetch(endpoint, {
+              method: 'POST',
+              headers: { ...authHeaders, 'content-type': 'application/json', 'X-DashScope-SSE': 'disable' },
+              body: JSON.stringify({
+                model: resolved.model,
+                input: {
+                  messages: [
+                    {
+                      role: 'user',
+                      content: [{ type: 'input_audio', input_audio: { data: audioData } }],
+                    },
+                  ],
+                },
+                parameters: {
+                  format: audioFormatFromContentType(req.contentType, req.filename),
+                  ...(language !== 'auto' ? { language_hints: [language] } : {}),
+                },
+              }),
+              signal: controller.signal,
+            });
+          }
+          if (dashScopeChat) {
+            return fetch(endpoint, {
+              method: 'POST',
+              headers: { ...authHeaders, 'content-type': 'application/json' },
+              body: JSON.stringify({
+                model: resolved.model,
+                messages: [
+                  {
+                    role: 'user',
+                    content: [
+                      {
+                        type: 'input_audio',
+                        input_audio: {
+                          data: `data:${req.contentType || 'audio/webm'};base64,${bytesToBase64(req.audio)}`,
+                        },
+                      },
+                    ],
+                  },
+                ],
+                stream: false,
+                ...(language !== 'auto' ? { asr_options: { language } } : {}),
+              }),
+              signal: controller.signal,
+            });
+          }
+          const form = new FormData();
+          form.append(
+            'file',
+            new Blob([req.audio], { type: req.contentType || 'application/octet-stream' }),
+            req.filename || 'audio.webm',
+          );
+          form.append('model', resolved.model);
+          if (language !== 'auto') form.append('language', language);
+          form.append('response_format', verbose ? 'verbose_json' : 'json');
+          return fetch(endpoint, { method: 'POST', headers: authHeaders, body: form, signal: controller.signal });
+        };
+        let res = await send(timestamps);
+        if (!dashScopeChat && !dashScopeNative && res.status === 400 && timestamps) {
+          const detail = await res.text().catch(() => '');
+          if (/verbose_json|response_format|timestamp/i.test(detail)) {
+            res = await send(false);
+          } else {
+            throw new LlmError('LLM_UPSTREAM_ERROR', `语音识别返回 400：${detail.slice(0, 300)}`, { status: 502 });
+          }
+        }
+        if (res.status === 429) {
+          throw new LlmError('RATE_LIMITED', '语音识别上游限流', { status: 429, retryable: true });
+        }
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          if (res.status === 404) {
+            throw new LlmError(
+              'VALIDATION_FAILED',
+              `语音识别接口返回 404：${dashScopeBypassedAudioEndpoint('asr', resolved.model)}（${endpoint}）`,
+              { status: 400 },
+            );
+          }
+          throw new LlmError('LLM_UPSTREAM_ERROR', `语音识别返回 ${res.status}：${detail}`, {
+            status: 502,
+            retryable: res.status >= 500,
+          });
+        }
+        const json = (await res.json().catch(() => null)) as {
+          text?: string;
+          model?: string;
+          code?: string;
+          message?: string;
+          choices?: Array<{ message?: { content?: unknown } }>;
+          output?: { text?: string; sentence?: { text?: string } };
+        } | null;
+        if (dashScopeNative) {
+          const out = json?.output;
+          const text =
+            (typeof out?.text === 'string' ? out.text : '') ||
+            (typeof out?.sentence?.text === 'string' ? out.sentence.text : '');
+          if (!text.trim() && typeof json?.code === 'string') {
+            throw new LlmError(
+              'VALIDATION_FAILED',
+              `语音识别返回 ${json.code}：${json.message ?? '上游拒绝请求'}`,
+              { status: 400 },
+            );
+          }
+          return {
+            text: text.trim(),
+            model: resolved.model,
+            engine: 'dashscope_native',
+          };
+        }
+        if (dashScopeChat) {
+          const content = json?.choices?.[0]?.message?.content;
+          const text = typeof content === 'string'
+            ? content
+            : Array.isArray(content)
+              ? content
+                  .map((part) => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
+                    ? (part as { text: string }).text
+                    : ''))
+                  .join('')
+              : '';
+          return {
+            text: text.trim(),
+            model: json?.model ?? resolved.model,
+            engine: 'dashscope_chat',
+          };
+        }
+        return {
+          text: typeof json?.text === 'string' ? json.text.trim() : '',
+          model: json?.model ?? resolved.model,
+          engine: 'openai_compatible',
+        };
+      } catch (err) {
+        if (err instanceof LlmError) throw err;
+        if ((err as Error)?.name === 'AbortError') {
+          throw new LlmError('LLM_TIMEOUT', `语音识别超过 ${timeoutMs}ms 未返回`, { status: 504 });
+        }
+        throw new LlmError('LLM_UPSTREAM_ERROR', `语音识别失败：${(err as Error)?.message ?? String(err)}`, {
+          status: 502,
+          retryable: true,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
   };
 }
 
@@ -798,6 +1334,29 @@ function clientKeyFor(
   const slot = clientConfig[stage];
   const useSlot = stage === 'default' || slot?.enabledOverride === true;
   return (useSlot ? slot?.apiKey?.trim() : '') || clientConfig.default?.apiKey?.trim() || '';
+}
+
+const AUDIO_CONTENT_TYPE: Record<VoiceFormat, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  pcm: 'audio/L16',
+  opus: 'audio/ogg',
+};
+
+/** 部分供应商返回 application/octet-stream，按请求格式兜底，避免前端无法播放 */
+function inferAudioContentType(header: string | null, format: VoiceFormat): string {
+  const ct = (header ?? '').split(';')[0].trim().toLowerCase();
+  if (ct && ct !== 'application/octet-stream' && ct.startsWith('audio/')) return ct;
+  return AUDIO_CONTENT_TYPE[format];
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 function trimSlash(url: string): string {

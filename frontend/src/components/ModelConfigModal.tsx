@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, isLocalBaseUrl, probeBackend } from '../api/client';
+import { TTS_VOICE_PRESETS } from '../domain/voice';
 import { resolveVendorIcon } from '../domain/vendorIcons';
 import {
   ModelProfile,
@@ -931,6 +932,13 @@ export function ModelConfigModal({
                 embedNorm: modelProfile.params?.embedNorm,
               }
             : {}),
+          ...(modelProfile.kind === 'tts'
+            ? {
+                ttsVoice: modelProfile.params?.ttsVoice,
+                ttsSpeed: modelProfile.params?.ttsSpeed,
+              }
+            : {}),
+          ...(modelProfile.kind === 'asr' ? { asrLang: modelProfile.params?.asrLang } : {}),
         });
         const metaParts = [
           res.dim ? `${res.dim}维${res.dimFallback ? '(默认)' : ''}` : '',
@@ -1155,6 +1163,120 @@ export function ModelConfigModal({
               </button>
             </div>
           </div>
+        </div>
+      );
+    }
+
+    if (m.kind === 'tts') {
+      return (
+        <div className="vc-adv-grid">
+          <div className="vc-two-col">
+            <div className="field-group">
+              <label className="field-label">音色 (voice)</label>
+              <input
+                type="text"
+                className="input input-compact"
+                placeholder="留空用默认；alloy / Cherry / longanhuan_v3…"
+                list={`tts-voices-${m.id}`}
+                value={p.ttsVoice ?? ''}
+                onChange={(e) => handlePatchModelParam(m.id, 'ttsVoice', e.target.value)}
+              />
+              <span className="mc-field-meta">
+                百炼：qwen3-tts-flash 用 Cherry/Serena/Ethan；qwen-audio-3.x-tts、cosyvoice-v3 用 longanhuan_v3 等长音色，且需业务空间域名。填错音色会自动回落到该接口默认音色。
+              </span>
+              <datalist id={`tts-voices-${m.id}`}>
+                {TTS_VOICE_PRESETS.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </datalist>
+            </div>
+            <div className="field-group">
+              <label className="field-label">音频格式</label>
+              <select
+                className="select select-compact"
+                value={p.ttsFormat ?? 'mp3'}
+                onChange={(e) =>
+                  handlePatchModelParam(m.id, 'ttsFormat', e.target.value as 'mp3' | 'wav' | 'pcm' | 'opus')
+                }
+              >
+                <option value="mp3">mp3（体积小，推荐）</option>
+                <option value="wav">wav（无损）</option>
+                <option value="opus">opus（低带宽）</option>
+                <option value="pcm">pcm（裸流）</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="vc-two-col">
+            <div className="field-group">
+              <div className="mc-field-head">
+                <label className="field-label">基础语速</label>
+                <span className="vc-slider-pill">{Number(p.ttsSpeed ?? 1).toFixed(2)}x</span>
+              </div>
+              <input
+                type="range"
+                min="0.5"
+                max="2"
+                step="0.05"
+                value={Number(p.ttsSpeed ?? 1)}
+                onChange={(e) => handlePatchModelParam(m.id, 'ttsSpeed', Number(e.target.value))}
+              />
+            </div>
+            <div className="field-group">
+              <label className="field-label">风格指令（可选，gpt-4o-mini-tts 等支持）</label>
+              <input
+                type="text"
+                className="input input-compact"
+                placeholder="如：沉稳、语速放慢强调重点"
+                value={p.ttsStyle ?? ''}
+                onChange={(e) => handlePatchModelParam(m.id, 'ttsStyle', e.target.value)}
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (m.kind === 'asr') {
+      return (
+        <div className="vc-adv-grid">
+          <div className="vc-two-col">
+            <div className="field-group">
+              <label className="field-label">识别语种</label>
+              <select
+                className="select select-compact"
+                value={p.asrLang ?? 'auto'}
+                onChange={(e) =>
+                  handlePatchModelParam(m.id, 'asrLang', e.target.value as 'auto' | 'zh' | 'en')
+                }
+              >
+                <option value="auto">auto（自动检测）</option>
+                <option value="zh">zh（中文，面试作答推荐）</option>
+                <option value="en">en（英文）</option>
+              </select>
+            </div>
+            <div className="vc-switch-row">
+              <span className="field-label">返回时间戳 (verbose_json)</span>
+              <button
+                type="button"
+                className="toggle-btn toggle-btn-compact"
+                aria-pressed={p.asrTimestamps !== false}
+                onClick={() => handlePatchModelParam(m.id, 'asrTimestamps', p.asrTimestamps === false)}
+              >
+                <span className={`switch-track ${p.asrTimestamps !== false ? 'is-on' : ''}`}>
+                  <span className="switch-thumb" />
+                </span>
+              </button>
+            </div>
+          </div>
+          <p className="vc-hint-text">
+            百炼千问识别：qwen3-asr-flash 自动走兼容层 /chat/completions；qwen-audio-3.1-asr-flash 走百炼原生
+            HTTP 接口。qwen-audio-*-realtime、*-asr-flash-streaming 等实时/流式模型只支持 WebSocket
+            推流，无法用于录音后一次性转写。其他厂商用 OpenAI 兼容 /audio/transcriptions（Whisper、SenseVoice、本地
+            faster-whisper 等）；返回时间戳仅对支持 verbose_json 的服务生效。
+          </p>
         </div>
       );
     }
@@ -1797,7 +1919,11 @@ export function ModelConfigModal({
                                           </div>
 
                                           {/* 高级参数折叠面板（仅对后端已接入的模型类型渲染） */}
-                                          {m.kind === 'chat' || m.kind === 'vision' || m.kind === 'embedding' ? (
+                                          {m.kind === 'chat' ||
+                                          m.kind === 'vision' ||
+                                          m.kind === 'embedding' ||
+                                          m.kind === 'tts' ||
+                                          m.kind === 'asr' ? (
                                             <div className="vc-adv-box">
                                               <button
                                                 type="button"

@@ -644,6 +644,8 @@ export function ResumeWorkspacePage({
 
   const flaggedItemIds = new Set(pending.map((s) => s.itemId));
   const expandedCount = paneOrder.filter((id) => !collapsedPanes[id]).length;
+  // 引导高亮用：第一条可见栏右侧的分割线
+  const firstExpandedPaneId = paneOrder.find((id) => !collapsedPanes[id]);
 
   /* ---------------- 画布交互回调 ---------------- */
   const toggleCollapsePane = (paneId: CanvasPaneId) => {
@@ -891,6 +893,7 @@ export function ResumeWorkspacePage({
         <button
           type="button"
           className="btn btn-compact btn-primary"
+          data-tour="analyze"
           onClick={handleReanalyzeWithScan}
           disabled={analyzing}
         >
@@ -1196,6 +1199,7 @@ export function ResumeWorkspacePage({
         <button
           type="button"
           className={`arc-dock-trigger ${resumeGlowTier}`}
+          data-tour="resume-library"
           aria-label="展开多简历抽屉"
           aria-expanded={dockOpen}
           onClick={handleDockMouseEnter}
@@ -1496,6 +1500,7 @@ export function ResumeWorkspacePage({
       <div
         ref={canvasRef}
         className={`tiled-canvas ${isResizing ? 'is-resizing' : ''}`}
+        data-tour="resume-canvas"
         role="region"
         aria-label="简历多模块协同画布"
       >
@@ -1543,6 +1548,7 @@ export function ResumeWorkspacePage({
               {prevExpandedId ? (
                 <div
                   className={`canvas-splitter ${isSplitterDragging ? 'is-dragging' : ''}`}
+                  data-tour={prevExpandedId === firstExpandedPaneId ? 'canvas-splitter' : undefined}
                   role="separator"
                   aria-orientation="vertical"
                   title="拖拽调节宽度，双击均分"

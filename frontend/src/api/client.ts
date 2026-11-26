@@ -305,6 +305,9 @@ export const api = {
       tokenParam?: 'max_completion_tokens' | 'max_tokens';
       embedDim?: string;
       embedNorm?: boolean;
+      ttsVoice?: string;
+      ttsSpeed?: number;
+      asrLang?: 'auto' | 'zh' | 'en';
     }) =>
       requestJson<{
         ok: boolean;
@@ -315,6 +318,7 @@ export const api = {
         dim?: number;
         dimFallback?: boolean;
         device?: string;
+        transcript?: string;
       }>('/models/test', {
         method: 'POST',
         body: payload,
@@ -966,6 +970,38 @@ export const api = {
         modelConfig,
         stage: 'vision_ocr',
       }),
+  },
+  audio: {
+    speech: (
+      payload: { text: string; voice?: string; speed?: number; format?: 'mp3' | 'wav' | 'pcm' | 'opus'; style?: string },
+      modelConfig: ModelConfigMap | null,
+    ) =>
+      requestJson<{
+        audio_base64: string;
+        content_type: string;
+        bytes: number;
+        model: string;
+        engine: 'openai_compatible' | 'dashscope_native';
+      }>('/audio/speech', { method: 'POST', body: payload, modelConfig, stage: 'tts' }),
+    transcribe: async (
+      file: Blob,
+      options: { filename?: string; language?: 'auto' | 'zh' | 'en'; modelConfig: ModelConfigMap | null; signal?: AbortSignal },
+    ) => {
+      const headers: Record<string, string> = { ...clientHeaders() };
+      const llmConfig = encodeLlmConfig(options.modelConfig ?? null, 'asr');
+      if (llmConfig) headers['X-LLM-Config'] = llmConfig;
+      const form = new FormData();
+      form.append('file', file, options.filename ?? 'answer.webm');
+      if (options.language && options.language !== 'auto') form.append('language', options.language);
+      const res = await fetch(`${API_BASE}/audio/transcriptions`, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: options.signal,
+      });
+      if (!res.ok) throw await parseError(res);
+      return (await res.json()) as { text: string; model: string; engine: string };
+    },
   },
 };
 

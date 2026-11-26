@@ -65,6 +65,20 @@ export const INITIAL_MODEL_CONFIG: ModelConfigMap = {
     model: 'qwen-plus',
     temperature: 0.4,
   },
+  tts: {
+    enabledOverride: false,
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    apiKey: '',
+    model: 'qwen3-tts-flash',
+    temperature: 0,
+  },
+  asr: {
+    enabledOverride: false,
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    apiKey: '',
+    model: 'qwen3-asr-flash',
+    temperature: 0,
+  },
   embedding: {
     enabledOverride: true,
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',

@@ -1,0 +1,236 @@
+/* ------------------------------------------------- 新手引导 / 示例模式提示 */
+
+.tour-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 8000;
+  pointer-events: none;
+}
+
+.tour-spotlight {
+  position: fixed;
+  border-radius: 16px;
+  box-shadow:
+    0 0 0 9999px oklch(7% 0.02 268 / 0.74),
+    0 0 0 2px var(--color-accent-hi),
+    0 0 36px oklch(77% 0.1 274 / 0.35);
+  transition:
+    top var(--dur-short) var(--ease-out),
+    left var(--dur-short) var(--ease-out),
+    width var(--dur-short) var(--ease-out),
+    height var(--dur-short) var(--ease-out);
+}
+
+.tour-card {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-md) var(--space-md) var(--space-sm);
+  border-radius: var(--radius-card);
+  border: var(--rule-hair) solid var(--color-accent-border);
+  background:
+    radial-gradient(120% 140% at 100% 0%, oklch(30% 0.06 274 / 0.55), transparent 60%),
+    var(--color-paper-2);
+  box-shadow: var(--shadow-modal);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  animation: tourCardIn var(--dur-short) var(--ease-out) both;
+}
+
+.tour-card.is-center {
+  border-color: var(--color-rule-strong);
+  background:
+    radial-gradient(120% 140% at 100% 0%, oklch(32% 0.07 274 / 0.5), transparent 62%),
+    var(--color-paper-2);
+}
+
+.tour-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+
+.tour-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  letter-spacing: 0.04em;
+  color: var(--color-accent-hi);
+}
+
+.tour-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+}
+
+.tour-close:hover {
+  background: var(--color-paper-hover);
+  color: var(--color-ink);
+}
+
+.tour-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: var(--display-weight);
+  letter-spacing: var(--tracking-display);
+  color: var(--color-ink);
+}
+
+.tour-body {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--color-ink-2);
+}
+
+.tour-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  margin-top: var(--space-2xs);
+}
+
+.tour-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tour-skip {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+  cursor: pointer;
+}
+
+.tour-skip:hover {
+  color: var(--color-ink-2);
+  text-decoration: underline;
+}
+
+.tour-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+/* 对话框：复用全局 modal 骨架，仅抬高层级并收窄宽度 */
+.tour-modal {
+  z-index: 7600;
+}
+
+.tour-dialog {
+  width: min(520px, 100%);
+}
+
+.tour-dialog-lead {
+  margin: 0;
+  font-size: var(--text-md);
+  line-height: 1.7;
+  color: var(--color-ink);
+}
+
+.tour-dialog-hint {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--color-muted);
+}
+
+.tour-modal .modal-header strong {
+  font-family: var(--font-display);
+  letter-spacing: var(--tracking-display);
+}
+
+.tour-modal .modal-footer .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 分割线调宽提示：指向高亮分割线的箭头胶囊 */
+.tour-arrow-hint {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: var(--radius-pill);
+  border: var(--rule-hair) solid var(--color-accent-border);
+  background: linear-gradient(
+    120deg,
+    oklch(28% 0.06 274 / 0.96),
+    oklch(20% 0.03 268 / 0.96)
+  );
+  color: var(--color-accent-hi);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  box-shadow: 0 10px 28px oklch(6% 0.02 268 / 0.6);
+  pointer-events: none;
+  animation: tourArrowPulse 1.6s ease-in-out infinite;
+}
+
+.tour-arrow-hint svg {
+  flex: none;
+}
+
+/* 引导期间强制点亮分割线：激光线 + 拖动握柄 */
+.canvas-splitter.is-tour-anchor::after {
+  height: 82%;
+  opacity: 1;
+}
+
+.canvas-splitter.is-tour-anchor .splitter-knob {
+  opacity: 1;
+  transform: scale(1.2);
+  background: oklch(22% 0.05 274 / 0.98);
+  border-color: var(--color-accent-hi);
+  box-shadow:
+    0 0 0 4px oklch(77% 0.1 274 / 0.16),
+    0 0 22px oklch(77% 0.1 274 / 0.55);
+}
+
+@keyframes tourArrowPulse {
+  0%,
+  100% {
+    transform: translateX(0);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translateX(3px);
+    opacity: 1;
+  }
+}
+
+@keyframes tourCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 720px) {
+  .tour-arrow-hint {
+    max-width: calc(100vw - 24px);
+    white-space: normal;
+  }
+}

@@ -82,6 +82,7 @@ import {
 import { chatCopilot } from './handlers/copilot.ts';
 import { uploadStorage } from './handlers/storage.ts';
 import { parseVisionOcr } from './handlers/parse.ts';
+import { audioSpeech, audioTranscribe } from './handlers/audio.ts';
 
 interface RouteDef {
   method: ApiRequest['method'];
@@ -164,6 +165,9 @@ const ROUTES: RouteDef[] = [
 
   { method: 'POST', pattern: '/storage/upload', handler: uploadStorage, requireClientId: true, note: '原始文件与扫描页图上传（op_id 幂等）' },
   { method: 'POST', pattern: '/parse/vision-ocr', handler: parseVisionOcr, requireClientId: true, note: '按 storage_keys[] 调用视觉模型转 Markdown（≤5 页）' },
+
+  { method: 'POST', pattern: '/audio/speech', handler: audioSpeech, requireClientId: true, note: 'TTS 朗读文本（语速/音色/格式可调，返回 base64 音频）' },
+  { method: 'POST', pattern: '/audio/transcriptions', handler: audioTranscribe, requireClientId: true, note: 'ASR 转写上传音频（multipart file，≤10MB）' },
 ];
 
 const COMPILED = ROUTES.map((route) => ({

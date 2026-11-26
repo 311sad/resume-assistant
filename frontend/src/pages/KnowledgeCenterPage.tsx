@@ -177,7 +177,7 @@ export function KnowledgeCenterPage({
     <div className="interview-shell view-animate">
       <div className="pane-toolbar">
         <div className="toolbar-group">
-          <div className="segmented" role="tablist" aria-label="知识资产分类">
+          <div className="segmented" role="tablist" aria-label="知识资产分类" data-tour="knowledge-tabs">
             {(
               [
                 ['exemplars', `模范简历 (${exemplarDocs.length})`],

@@ -5,11 +5,24 @@
 
 import { ApiError } from '../_shared/http.ts';
 import {
+  asyncFiletransUnsupportedMessage,
+  dashScopeBypassedAudioEndpoint,
+  dashScopeGenerationEndpoint,
+  dashScopeTtsEndpoint,
+  dashScopeTtsNotFoundMessage,
+  isAsyncFiletransAsr,
+  isDashScopeNativeAudioAsr,
+  isDashScopeNativeTts,
+  isDashScopeQwenAsr,
   isLocalSentenceTransformersUrl,
+  isRealtimeOnlyVoiceModel,
   isUnsupportedDimensionError,
   LLM_STAGES,
+  normalizeDashScopeTtsVoice,
   parsePositiveInt,
+  realtimeVoiceUnsupportedMessage,
   shouldDisableThinking,
+  usesDashScopeSpeechSynthesizer,
 } from '../_shared/llm_router.ts';
 import type { HandlerCtx } from '../context.ts';
 
@@ -473,6 +486,9 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
     tokenParam?: unknown;
     embedDim?: unknown;
     embedNorm?: unknown;
+    ttsVoice?: unknown;
+    ttsSpeed?: unknown;
+    asrLang?: unknown;
   };
   const baseUrlRaw = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
   const model = typeof body.model === 'string' ? body.model.trim() : '';
@@ -480,6 +496,10 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
   const tokenParam = body.tokenParam === 'max_tokens' ? 'max_tokens' : 'max_completion_tokens';
   const embedDim = parsePositiveInt(body.embedDim);
   const embedNorm = body.embedNorm !== false;
+  const ttsVoice = typeof body.ttsVoice === 'string' && body.ttsVoice.trim() ? body.ttsVoice.trim() : '';
+  const ttsSpeedNum = Number(body.ttsSpeed);
+  const ttsSpeed = Number.isFinite(ttsSpeedNum) && ttsSpeedNum > 0 ? Math.min(2, Math.max(0.5, ttsSpeedNum)) : 1;
+  const asrLang = body.asrLang === 'zh' || body.asrLang === 'en' ? body.asrLang : '';
 
   if (!baseUrlRaw) {
     throw new ApiError('VALIDATION_FAILED', '请先在「连接设置」填写 API 地址');
@@ -489,6 +509,12 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
   }
   if ((kind === 'chat' || kind === 'vision') && TRANSLATION_MODEL_HINT.test(model)) {
     throw new ApiError('VALIDATION_FAILED', translationModelMessage(model));
+  }
+  if (kind === 'asr' && isAsyncFiletransAsr(model)) {
+    throw new ApiError('VALIDATION_FAILED', asyncFiletransUnsupportedMessage(model), { status: 400 });
+  }
+  if ((kind === 'tts' || kind === 'asr') && isRealtimeOnlyVoiceModel(model)) {
+    throw new ApiError('VALIDATION_FAILED', realtimeVoiceUnsupportedMessage(kind, model), { status: 400 });
   }
 
   // 本机直读权重目录（Python sentence-transformers）
@@ -541,6 +567,7 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
   let endpoint = cleanBase;
 
   let dimFallback = false;
+  let transcript: string | undefined;
 
   try {
     let res: Response;
@@ -572,13 +599,130 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
           });
         }
       }
-    } else if (kind === 'asr' || kind === 'tts') {
-      endpoint = `${cleanBase}/models`;
-      res = await fetch(endpoint, {
-        method: 'GET',
-        headers: buildAuthHeaders(parsed, apiKey),
-        signal: controller.signal,
-      });
+    } else if (kind === 'tts') {
+      if (isDashScopeNativeTts(cleanBase, model)) {
+        endpoint = dashScopeTtsEndpoint(cleanBase, model);
+        const nativeVoice = normalizeDashScopeTtsVoice(model, ttsVoice);
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            input: usesDashScopeSpeechSynthesizer(model)
+              ? { text: '你好，这是语音连通性检测。', voice: nativeVoice, format: 'wav', sample_rate: 24000 }
+              : { text: '你好，这是语音连通性检测。', voice: nativeVoice },
+          }),
+          signal: controller.signal,
+        });
+        // 百炼原生接口可能 HTTP 200 但 body 带错误码，必须校验音频地址
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            output?: { audio?: { url?: string } };
+            code?: string;
+            message?: string;
+          } | null;
+          if (!json?.output?.audio?.url) {
+            throw new ApiError(
+              'LLM_UPSTREAM_ERROR',
+              `百炼语音合成未返回音频：${json?.message ?? json?.code ?? '响应结构不符'}`,
+              { status: 502 },
+            );
+          }
+        }
+      } else {
+        endpoint = `${cleanBase}/audio/speech`;
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            input: '你好，这是语音连通性检测。',
+            speed: ttsSpeed,
+            response_format: 'mp3',
+            ...(ttsVoice ? { voice: ttsVoice } : {}),
+          }),
+          signal: controller.signal,
+        });
+      }
+    } else if (kind === 'asr') {
+      if (isDashScopeNativeAudioAsr(cleanBase, model)) {
+        endpoint = dashScopeGenerationEndpoint(cleanBase);
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { ...headers, 'X-DashScope-SSE': 'disable' },
+          body: JSON.stringify({
+            model,
+            input: {
+              messages: [
+                {
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'input_audio',
+                      input_audio: { data: `data:audio/wav;base64,${bytesToBase64(buildProbeWav())}` },
+                    },
+                  ],
+                },
+              ],
+            },
+            parameters: { format: 'wav', ...(asrLang ? { language_hints: [asrLang] } : {}) },
+          }),
+          signal: controller.signal,
+        });
+        // 百炼原生接口可能 HTTP 200 但 body 带错误码，必须校验识别结果
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            output?: { text?: string; sentence?: { text?: string } };
+            code?: string;
+            message?: string;
+          } | null;
+          if (!json?.output && json?.code) {
+            throw new ApiError(
+              'VALIDATION_FAILED',
+              `语音识别返回 ${json.code}：${json.message ?? '上游拒绝请求'}`,
+              { status: 400 },
+            );
+          }
+          const nativeText = json?.output?.text ?? json?.output?.sentence?.text;
+          if (typeof nativeText === 'string') transcript = nativeText.slice(0, 80);
+        }
+      } else if (isDashScopeQwenAsr(cleanBase, model)) {
+        endpoint = `${cleanBase}/chat/completions`;
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'input_audio',
+                    input_audio: { data: `data:audio/wav;base64,${bytesToBase64(buildProbeWav())}` },
+                  },
+                ],
+              },
+            ],
+            stream: false,
+            ...(asrLang ? { asr_options: { language: asrLang } } : {}),
+          }),
+          signal: controller.signal,
+        });
+      } else {
+        endpoint = `${cleanBase}/audio/transcriptions`;
+        const form = new FormData();
+        form.append('file', new Blob([buildProbeWav()], { type: 'audio/wav' }), 'probe.wav');
+        form.append('model', model);
+        form.append('response_format', 'json');
+        if (asrLang) form.append('language', asrLang);
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildAuthHeaders(parsed, apiKey),
+          body: form,
+          signal: controller.signal,
+        });
+      }
     } else {
       endpoint = `${cleanBase}/chat/completions`;
       const thinkingModel = shouldDisableThinking(model, cleanBase);
@@ -628,6 +772,18 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
     const latencyMs = Math.max(1, Date.now() - startedAt);
     if (!res.ok) {
       const detail = await extractUpstreamError(res);
+      if (res.status === 404 && kind === 'tts' && isDashScopeNativeTts(cleanBase, model)) {
+        throw new ApiError('VALIDATION_FAILED', dashScopeTtsNotFoundMessage(model, endpoint, detail), {
+          status: 400,
+        });
+      }
+      if (res.status === 404 && (kind === 'tts' || kind === 'asr') && !isDashScopeNativeAudioAsr(cleanBase, model)) {
+        throw new ApiError(
+          'VALIDATION_FAILED',
+          `连通性检测失败（HTTP 404）：${dashScopeBypassedAudioEndpoint(kind, model)}（请求地址：${endpoint}）`,
+          { status: 400 },
+        );
+      }
       // 厂商在 OpenAI 兼容层里没有该模型（常见于翻译/图像等原生接口专用模型）：报错原文容易误导成 Base URL 填错
       if (res.status === 404 && /openai compatibility mode|unsupported model/i.test(detail)) {
         throw new ApiError(
@@ -647,6 +803,18 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
       const vec = json?.data?.[0]?.embedding;
       if (Array.isArray(vec) && vec.length > 0) dim = vec.length;
     }
+    if (kind === 'asr' && transcript === undefined) {
+      const json = (await res.json().catch(() => null)) as {
+        text?: string;
+        choices?: Array<{ message?: { content?: unknown } }>;
+      } | null;
+      if (typeof json?.text === 'string') {
+        transcript = json.text.slice(0, 80);
+      } else {
+        const content = json?.choices?.[0]?.message?.content;
+        if (typeof content === 'string') transcript = content.slice(0, 80);
+      }
+    }
 
     return {
       ok: true,
@@ -656,6 +824,7 @@ export async function testProviderModel(ctx: HandlerCtx): Promise<unknown> {
       kind,
       ...(dim ? { dim } : {}),
       ...(dimFallback ? { dimFallback: true } : {}),
+      ...(transcript !== undefined ? { transcript } : {}),
     };
   } catch (err) {
     if (err instanceof ApiError) throw err;
@@ -706,4 +875,39 @@ export async function pickLocalModelFolder(ctx: HandlerCtx): Promise<unknown> {
     );
   }
   return ctx.services.pickLocalFolder(folderName ? { folderName, files } : undefined);
+}
+
+/** ASR 连通性探活用的 0.4s 静音 WAV（16kHz/16bit/单声道）：合法容器比随机字节更能区分「端点错」与「密钥错」 */
+function buildProbeWav(): Uint8Array {
+  const sampleRate = 16_000;
+  const samples = Math.round(sampleRate * 0.4);
+  const dataBytes = samples * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  return new Uint8Array(buffer);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }

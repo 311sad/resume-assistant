@@ -18,6 +18,8 @@ export type ModelStageKey =
   | 'interviewer'
   | 'evaluator'
   | 'copilot'
+  | 'tts'
+  | 'asr'
   | 'embedding';
 
 export interface ModelAdvancedParams {

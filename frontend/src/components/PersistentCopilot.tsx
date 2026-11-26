@@ -20,12 +20,14 @@ import {
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { fieldDiffView, inlineRow, type DiffChunk } from '../domain/diff';
+import { VoiceInputButton } from './VoiceInputButton';
 import {
   CopilotMessage,
   CopilotResumeDiffProposal,
   CopilotSession,
   CopilotToolTrace,
   InterviewMode,
+  ModelConfigMap,
   NavTab,
 } from '../types';
 
@@ -51,6 +53,11 @@ interface PersistentCopilotProps {
   onComposerFocusChange?: (focused: boolean) => void;
   onClose?: () => void;
   readOnly?: boolean;
+  onOpenGuide?: () => void;
+  /** 语音输入：需后端 ASR 槽位已配置 */
+  voiceModelConfig?: ModelConfigMap | null;
+  useAsrApi?: boolean;
+  asrLanguage?: 'auto' | 'zh' | 'en';
 }
 
 const GUIDE_TEXT =
@@ -381,8 +388,13 @@ export function PersistentCopilot({
   onComposerFocusChange,
   onClose,
   readOnly = false,
+  onOpenGuide,
+  voiceModelConfig,
+  useAsrApi = false,
+  asrLanguage = 'auto',
 }: PersistentCopilotProps) {
   const [input, setInput] = useState('');
+  const [voiceError, setVoiceError] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
 
   const isStrictLocked = interviewRunning && interviewMode === 'strict';
@@ -434,7 +446,7 @@ export function PersistentCopilot({
           <button
             type="button"
             className="btn btn-compact btn-ghost"
-            onClick={() => onSendMessage('系统功能怎么使用？给我一份操作引导')}
+            onClick={() => (onOpenGuide ? onOpenGuide() : onSendMessage('系统功能怎么使用？给我一份操作引导'))}
           >
             <BookOpen size={13} aria-hidden="true" />
             <span>指南</span>
@@ -609,6 +621,14 @@ export function PersistentCopilot({
       </div>
 
       <div className="copilot-composer">
+        {voiceError ? (
+          <div className="voice-error-note" role="alert">
+            <span>{voiceError}</span>
+            <button type="button" aria-label="关闭语音错误提示" onClick={() => setVoiceError('')}>
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
         <textarea
           className="textarea"
           rows={2}
@@ -633,7 +653,18 @@ export function PersistentCopilot({
             }
           }}
         />
-        <div className="action-row" style={{ justifyContent: 'flex-end' }}>
+        <div className="action-row" style={{ justifyContent: 'space-between' }}>
+          <div className="action-row">
+            {useAsrApi && voiceModelConfig && !readOnly ? (
+              <VoiceInputButton
+                modelConfig={voiceModelConfig}
+                language={asrLanguage}
+                title="语音提问：点击开始录音，再点一次转成文字"
+                onError={(msg) => setVoiceError(msg)}
+                onText={(text) => setInput((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text))}
+              />
+            ) : null}
+          </div>
           <button
             type="button"
             className="btn btn-primary"

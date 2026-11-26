@@ -1,10 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { BookOpenCheck, CheckCircle2, Lock, Play, Send, SkipForward } from 'lucide-react';
+import { BookOpenCheck, CheckCircle2, LoaderCircle, Lock, Pause, Play, Send, SkipForward, Volume2, VolumeX } from 'lucide-react';
 import { GlassSelect } from '../components/GlassSelect';
+import { VoiceInputButton } from '../components/VoiceInputButton';
 import { api, newOpId } from '../api/client';
 import { collectPostQuestions } from '../domain/experienceCollection';
+import {
+  TTS_VOICE_PRESETS,
+  VoicePrefs,
+  isSpeechCached,
+  loadVoicePrefs,
+  prefetchSpeech,
+  saveVoicePrefs,
+  speakableText,
+  synthesizeSpeech,
+} from '../domain/voice';
 import {
   DEFAULT_FOLLOWUP_LIMIT,
   MAX_MAIN_QUESTIONS,
@@ -64,6 +75,8 @@ interface MockInterviewPageProps {
   backendLive: boolean;
   useInterviewerApi: boolean;
   useEvaluatorApi: boolean;
+  useTtsApi: boolean;
+  useAsrApi: boolean;
   modelConfig: ModelConfigMap;
   ensureResumeVersionOnServer: (versionId: string) => Promise<string>;
 }
@@ -102,6 +115,8 @@ export function MockInterviewPage({
   backendLive,
   useInterviewerApi,
   useEvaluatorApi,
+  useTtsApi,
+  useAsrApi,
   modelConfig,
   ensureResumeVersionOnServer,
 }: MockInterviewPageProps) {
@@ -220,6 +235,159 @@ export function MockInterviewPage({
   /** 同一次操作的多条回执按顺序拼接，后面的准备结果不会吃掉熔断说明 */
   const pushNotice = (msg: string) => setNotice((prev) => (prev ? `${prev}；${msg}` : msg));
 
+  /* ---------------------- 考官语音（TTS）与语音作答 ---------------------- */
+
+  const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
+  const [speakingTurnId, setSpeakingTurnId] = useState('');
+  const [ttsBusyTurnId, setTtsBusyTurnId] = useState('');
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const autoSpokenTurnRef = useRef('');
+  const ttsRequestRef = useRef(0);
+
+  const patchVoicePrefs = (patch: Partial<VoicePrefs>) => {
+    setVoicePrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveVoicePrefs(next);
+      return next;
+    });
+    if (patch.speed !== undefined && audioRef.current) {
+      audioRef.current.playbackRate = patch.speed;
+    }
+  };
+
+  const stopVoicePlayback = () => {
+    ttsRequestRef.current += 1;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    setSpeakingTurnId('');
+    setTtsBusyTurnId('');
+  };
+
+  const playInterviewerVoice = async (turnId: string, content: string) => {
+    if (!useTtsApi) return;
+    const plain = speakableText(content);
+    if (!plain) return;
+    stopVoicePlayback();
+    const requestId = ttsRequestRef.current;
+    setTtsBusyTurnId(turnId);
+    try {
+      const speech = await synthesizeSpeech(
+        plain,
+        modelConfig,
+        voicePrefs.voice ? { voice: voicePrefs.voice } : undefined,
+      );
+      if (requestId !== ttsRequestRef.current) return;
+      if (!audioRef.current) {
+        const el = new Audio();
+        el.onended = () => setSpeakingTurnId('');
+        el.onerror = () => {
+          setSpeakingTurnId('');
+          pushNotice('音频播放失败：浏览器可能不支持当前音频格式，可在模型配置改用 mp3');
+        };
+        audioRef.current = el;
+      }
+      const el = audioRef.current;
+      el.src = speech.url;
+      el.playbackRate = voicePrefs.speed;
+      setTtsBusyTurnId('');
+      setSpeakingTurnId(turnId);
+      await el.play();
+    } catch (err) {
+      if (requestId !== ttsRequestRef.current) return;
+      setTtsBusyTurnId('');
+      setSpeakingTurnId('');
+      pushNotice(`考官语音生成失败：${err instanceof Error ? err.message : '请检查语音合成模型配置'}`);
+    }
+  };
+
+  const latestInterviewerTurn = (q: InterviewQuestionItem) => {
+    for (let i = q.qaThread.length - 1; i >= 0; i -= 1) {
+      if (q.qaThread[i].role === 'interviewer') return q.qaThread[i];
+    }
+    return null;
+  };
+
+  const lastInterviewerTurn = useMemo(() => {
+    if (!currentQ) return null;
+    return latestInterviewerTurn(currentQ);
+  }, [currentQ]);
+
+  const ttsVoiceOption = voicePrefs.voice ? { voice: voicePrefs.voice } : undefined;
+
+  /** 出题/追问都等语音写入缓存后再展示，朗读时直接播放 */
+  const ensureInterviewerAudio = async (content: string | undefined) => {
+    if (!useTtsApi || !voicePrefs.interviewTtsEnabled || !content) return;
+    await prefetchSpeech(content, modelConfig, ttsVoiceOption);
+  };
+
+  /** 当前题最新考官发言语音未就绪时，先占位等待（覆盖恢复会话等未经主动门控的入口） */
+  const [audioPrimingTurnId, setAudioPrimingTurnId] = useState('');
+  useEffect(() => {
+    if (!running || !currentQ || !lastInterviewerTurn || !useTtsApi || !voicePrefs.interviewTtsEnabled) {
+      setAudioPrimingTurnId('');
+      return;
+    }
+    if (isSpeechCached(lastInterviewerTurn.content, modelConfig, ttsVoiceOption)) {
+      setAudioPrimingTurnId('');
+      return;
+    }
+    let alive = true;
+    setAudioPrimingTurnId(lastInterviewerTurn.id);
+    void ensureInterviewerAudio(lastInterviewerTurn.content).finally(() => {
+      if (alive) setAudioPrimingTurnId('');
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, currentQ?.id, lastInterviewerTurn?.id, useTtsApi, voicePrefs.interviewTtsEnabled]);
+
+  /** 作答期间预热后续两题已备好的语音，轮到该题时无需等待合成 */
+  const prefetchedTurnRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!running || !useTtsApi || !voicePrefs.interviewTtsEnabled) return;
+    // 本地引擎按需出题：先在作答期间把下一题备好，才能顺手预热其语音
+    const usesLocalEngine = !(session?.backedByServer && backendLive);
+    if (usesLocalEngine) {
+      const immediate = questions[currentIdx + 1];
+      if (immediate && !immediate.prepared && !immediate.isSkipped) {
+        onUpdateQuestions(prepare(questions, immediate.id));
+        return;
+      }
+    }
+    const upcoming = questions
+      .filter((q, i) => i > currentIdx && !q.isSkipped && !q.evalResult && q.prepared)
+      .slice(0, 2);
+    for (const q of upcoming) {
+      const turn = latestInterviewerTurn(q);
+      if (!turn || prefetchedTurnRef.current.has(turn.id)) continue;
+      prefetchedTurnRef.current.add(turn.id);
+      void prefetchSpeech(turn.content, modelConfig, ttsVoiceOption);
+    }
+    // 只在题单/切题变化时补预热；失败不重试，播放时再提示
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [questions, currentIdx, running, useTtsApi, voicePrefs.interviewTtsEnabled]);
+
+  useEffect(() => {
+    if (!running || !currentQ) {
+      stopVoicePlayback();
+      return;
+    }
+    if (!useTtsApi || !voicePrefs.interviewTtsEnabled || !lastInterviewerTurn) return;
+    if (audioPrimingTurnId) return;
+    if (autoSpokenTurnRef.current === lastInterviewerTurn.id) return;
+    autoSpokenTurnRef.current = lastInterviewerTurn.id;
+    void playInterviewerVoice(lastInterviewerTurn.id, lastInterviewerTurn.content);
+    // playInterviewerVoice 每次渲染重建，只以提问标识与开关作为触发条件
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, currentQ?.id, lastInterviewerTurn?.id, useTtsApi, voicePrefs.interviewTtsEnabled, audioPrimingTurnId]);
+
+  useEffect(() => () => stopVoicePlayback(), []);
+
+  const asrLanguage = (modelConfig.asr?.enabledOverride ? modelConfig.asr?.params?.asrLang : undefined) ?? 'auto';
+
   const prepare = (list: InterviewQuestionItem[], id: string) => {
     if (!engineInput) return list;
     const result = prepareQuestion(list, id, engineInput);
@@ -335,6 +503,9 @@ export function MockInterviewPage({
             );
           }
 
+          const firstTurn = initialQuestions[0] ? latestInterviewerTurn(initialQuestions[0]) : null;
+          await ensureInterviewerAudio(firstTurn?.content);
+
           questionsRef.current = initialQuestions;
           onStartSession(serverSession);
           onUpdateQuestions(initialQuestions);
@@ -389,17 +560,21 @@ export function MockInterviewPage({
         backedByServer: false,
         createdAt: nowLabel,
       };
-      onStartSession(nextSession);
-      setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
-      onUpdateQuestions(slots);
-      setCurrentIdx(0);
-      setAnswerDraft('');
-      setShowAnalysis(false);
-      onSessionStatus('in_progress');
-      onSetRunning(true);
+      void (async () => {
+        setBusyAction('starting');
+        await ensureInterviewerAudio(latestInterviewerTurn(slots[0])?.content);
+        setBusyAction('');
+        onStartSession(nextSession);
+        setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
+        onUpdateQuestions(slots);
+        setCurrentIdx(0);
+        setAnswerDraft('');
+        setShowAnalysis(false);
+        onSessionStatus('in_progress');
+        onSetRunning(true);
+      })();
       return;
     }
-
     const slots = planQuestionSlots({
       sessionId,
       mode,
@@ -428,43 +603,63 @@ export function MockInterviewPage({
       backedByServer: false,
       createdAt: nowLabel,
     };
-    onStartSession(nextSession);
-    setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
-    onUpdateQuestions(prepare(slots, slots[0].id));
-    setCurrentIdx(0);
-    setAnswerDraft('');
-    setShowAnalysis(false);
-    onSessionStatus('in_progress');
-    onSetRunning(true);
+    const preparedSlots = prepare(slots, slots[0].id);
+    void (async () => {
+      setBusyAction('starting');
+      await ensureInterviewerAudio(latestInterviewerTurn(preparedSlots[0])?.content);
+      setBusyAction('');
+      onStartSession(nextSession);
+      setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
+      onUpdateQuestions(preparedSlots);
+      setCurrentIdx(0);
+      setAnswerDraft('');
+      setShowAnalysis(false);
+      onSessionStatus('in_progress');
+      onSetRunning(true);
+    })();
   };
 
-  const gotoNext = (list: InterviewQuestionItem[], fromIdx: number) => {
+  /** 下一题先准备好题干与考官语音再亮相；TTS 关闭时保持原即时切题 */
+  const gotoNext = async (list: InterviewQuestionItem[], fromIdx: number) => {
     const nextIdx = list.findIndex((q, i) => i > fromIdx && !q.isSkipped && !q.evalResult);
     if (nextIdx < 0) {
       onSessionStatus('completed');
       pushNotice('全部题目已完成，请点击右上角「交卷并批改」');
       return;
     }
-    setCurrentIdx(nextIdx);
-    setAnswerDraft('');
-    setShowAnalysis(false);
-    const nextQ = list[nextIdx];
+    let nextList = list;
+    let nextQ = list[nextIdx];
     if (session?.backedByServer && backendLive) {
       if (!nextQ.prepared) {
         setBusyAction('starting');
-        void api.interviews
-          .prepare(session.id, nextQ.id, newOpId(`prep-${nextQ.seqIndex}`), modelConfig, mode)
-          .then((res) => {
-            replaceQuestionInList(res.question);
-          })
-          .catch((err) => {
-            pushNotice(`下一题生成失败：${err instanceof Error ? err.message : '请重试'}`);
-          })
-          .finally(() => setBusyAction(''));
+        try {
+          const res = await api.interviews.prepare(
+            session.id,
+            nextQ.id,
+            newOpId(`prep-${nextQ.seqIndex}`),
+            modelConfig,
+            mode,
+          );
+          nextList = replaceQuestionInList(res.question);
+          nextQ = res.question;
+        } catch (err) {
+          pushNotice(`下一题生成失败：${err instanceof Error ? err.message : '请重试'}`);
+        }
       }
-      return;
+    } else {
+      nextList = prepare(nextList, nextQ.id);
+      nextQ = nextList.find((q) => q.id === nextQ.id) ?? nextQ;
+      onUpdateQuestions(nextList);
     }
-    onUpdateQuestions(prepare(list, nextQ.id));
+    const nextTurn = latestInterviewerTurn(nextQ);
+    if (nextTurn) {
+      setBusyAction('starting');
+      await ensureInterviewerAudio(nextTurn.content);
+    }
+    setBusyAction('');
+    setCurrentIdx(nextIdx);
+    setAnswerDraft('');
+    setShowAnalysis(false);
   };
 
   const handleSubmitAnswer = () => {
@@ -480,6 +675,10 @@ export function MockInterviewPage({
       void (async () => {
         try {
           const res = await api.interviews.answer(session.id, currentQ.id, text, opId, modelConfig, mode);
+          // 追问连同语音一起备好再展示；推进到下一题时由 gotoNext 统一把关
+          if (res.action === 'FOLLOW_UP') {
+            await ensureInterviewerAudio(latestInterviewerTurn(res.question)?.content);
+          }
           const nextList = replaceQuestionInList(res.question);
           setAnswerDraft('');
           setBusyAction('');
@@ -494,7 +693,7 @@ export function MockInterviewPage({
             pushNotice('全部题目已完成，请点击右上角「交卷并逐题批改」');
             return;
           }
-          gotoNext(nextList, currentIdx);
+          void gotoNext(nextList, currentIdx);
         } catch (err) {
           setBusyAction('');
           setNotice(`提交作答失败：${err instanceof Error ? err.message : '请重试'}`);
@@ -504,16 +703,27 @@ export function MockInterviewPage({
     }
 
     const outcome = submitAnswer(questions, currentQ.id, text, mode, baguChunks);
+    if (outcome.next === 'followup') {
+      const followTurn = latestInterviewerTurn(
+        outcome.questions.find((q) => q.id === currentQ.id) ?? currentQ,
+      );
+      setBusyAction('answering');
+      void (async () => {
+        await ensureInterviewerAudio(followTurn?.content);
+        onUpdateQuestions(outcome.questions);
+        setAnswerDraft('');
+        setNotice('');
+        setBusyAction('');
+      })();
+      return;
+    }
     onUpdateQuestions(outcome.questions);
     setAnswerDraft('');
     setNotice('');
-    if (outcome.next === 'followup') {
-      return;
-    }
     if (outcome.fuseHit) {
       pushNotice(`已达 ${followupLimit} 轮追问上限，自动进入下一题`);
     }
-    gotoNext(outcome.questions, currentIdx);
+    void gotoNext(outcome.questions, currentIdx);
   };
 
   const handleSkip = () => {
@@ -531,7 +741,7 @@ export function MockInterviewPage({
             pushNotice('全部题目已完成，请点击右上角「交卷并逐题批改」');
             return;
           }
-          gotoNext(nextList, currentIdx);
+          void gotoNext(nextList, currentIdx);
         } catch (err) {
           setBusyAction('');
           setNotice(`跳过失败：${err instanceof Error ? err.message : '请求异常'}`);
@@ -542,7 +752,7 @@ export function MockInterviewPage({
     const next = skipQuestion(questions, currentQ.id, mode);
     onUpdateQuestions(next);
     setNotice('练习模式已跳过本题，本题按未作答计入批改');
-    gotoNext(next, currentIdx);
+    void gotoNext(next, currentIdx);
   };
 
   const handleToggleAnalysis = () => {
@@ -730,7 +940,7 @@ export function MockInterviewPage({
             ) : null}
           </div>
 
-          <div className="exam-setup-grid">
+          <div className="exam-setup-grid" data-tour="interview-modes">
             <button
               type="button"
               className={`mode-option ${mode === 'strict' ? 'is-selected' : ''}`}
@@ -888,7 +1098,9 @@ export function MockInterviewPage({
                 <Play size={14} aria-hidden="true" />
                 <span>
                   {busyAction === 'starting'
-                    ? '准备题目中…'
+                    ? useTtsApi && voicePrefs.interviewTtsEnabled
+                      ? '准备题目与考官语音…'
+                      : '准备题目中…'
                     : `开始${practice ? '原题练习' : mode === 'strict' ? '实战面试' : '练习面试'}`}
                 </span>
               </button>
@@ -939,6 +1151,69 @@ export function MockInterviewPage({
         </div>
       ) : null}
 
+      <div className="voice-bar">
+        {useTtsApi ? (
+          <>
+            <button
+              type="button"
+              className={`btn btn-ghost btn-compact ${voicePrefs.interviewTtsEnabled ? 'is-active' : ''}`}
+              aria-pressed={voicePrefs.interviewTtsEnabled}
+              title="面试官提问与追问生成后自动朗读"
+              onClick={() => patchVoicePrefs({ interviewTtsEnabled: !voicePrefs.interviewTtsEnabled })}
+            >
+              {voicePrefs.interviewTtsEnabled ? (
+                <Volume2 size={14} aria-hidden="true" />
+              ) : (
+                <VolumeX size={14} aria-hidden="true" />
+              )}
+              <span>{voicePrefs.interviewTtsEnabled ? '自动朗读已开' : '自动朗读已关'}</span>
+            </button>
+
+            <label className="voice-slider">
+              <span className="meta-mono">语速 {voicePrefs.speed.toFixed(2)}x</span>
+              <input
+                type="range"
+                min="0.5"
+                max="2"
+                step="0.05"
+                value={voicePrefs.speed}
+                onChange={(e) => patchVoicePrefs({ speed: Number(e.target.value) })}
+              />
+            </label>
+
+            <select
+              className="select select-compact"
+              aria-label="考官音色"
+              value={voicePrefs.voice}
+              onChange={(e) => patchVoicePrefs({ voice: e.target.value })}
+            >
+              <option value="">音色：跟随模型配置</option>
+              {TTS_VOICE_PRESETS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label}
+                </option>
+              ))}
+            </select>
+
+            {busyAction === 'starting' || audioPrimingTurnId ? (
+              <span className="meta-mono voice-preparing">
+                <LoaderCircle size={12} className="voice-spin" aria-hidden="true" /> 考官语音生成中，题目与朗读一起就绪…
+              </span>
+            ) : null}
+            {speakingTurnId || ttsBusyTurnId ? (
+              <button type="button" className="btn btn-ghost btn-compact" onClick={stopVoicePlayback}>
+                <Pause size={13} aria-hidden="true" />
+                <span>{ttsBusyTurnId ? '生成中… 取消' : '停止朗读'}</span>
+              </button>
+            ) : null}
+          </>
+        ) : (
+          <span className="meta-mono">
+            考官语音与语音作答未启用：在「模型配置 → 业务阶段分配」绑定 TTS / ASR 模型后，提问与追问可自动朗读、作答可语音输入
+          </span>
+        )}
+      </div>
+
       <div className="exam-feed">
         <div className="exam-column">
           <div className="turn-bubble is-interviewer">
@@ -950,7 +1225,17 @@ export function MockInterviewPage({
             </div>
           </div>
 
-          {currentQ.qaThread.map((turn) => (
+          {audioPrimingTurnId ? (
+            <div className="turn-bubble is-interviewer">
+              <div className="turn-meta">
+                <span>考官出题中</span>
+              </div>
+              <span className="meta-mono voice-preparing">
+                <LoaderCircle size={12} className="voice-spin" aria-hidden="true" /> 题目与朗读一起就绪…
+              </span>
+            </div>
+          ) : (
+            currentQ.qaThread.map((turn) => (
             <div
               key={turn.id}
               className={`turn-bubble ${turn.role === 'interviewer' ? 'is-interviewer' : 'is-candidate'}`}
@@ -963,10 +1248,34 @@ export function MockInterviewPage({
                       : `主问题 #${currentQ.seqIndex}`
                     : '我的作答'}
                 </span>
+                {turn.role === 'interviewer' && useTtsApi ? (
+                  <button
+                    type="button"
+                    className="voice-replay-btn"
+                    aria-label={speakingTurnId === turn.id ? '停止朗读这条提问' : '朗读这条提问'}
+                    title={speakingTurnId === turn.id ? '停止朗读' : '朗读这条提问'}
+                    onClick={() => {
+                      if (speakingTurnId === turn.id) {
+                        stopVoicePlayback();
+                      } else {
+                        void playInterviewerVoice(turn.id, turn.content);
+                      }
+                    }}
+                  >
+                    {ttsBusyTurnId === turn.id ? (
+                      <LoaderCircle size={12} className="voice-spin" aria-hidden="true" />
+                    ) : speakingTurnId === turn.id ? (
+                      <Pause size={12} aria-hidden="true" />
+                    ) : (
+                      <Volume2 size={12} aria-hidden="true" />
+                    )}
+                  </button>
+                ) : null}
               </div>
               <div>{turn.content}</div>
             </div>
-          ))}
+            ))
+          )}
 
           {mode === 'practice' && showAnalysis ? (
             <div className="practice-analysis-box">
@@ -1015,7 +1324,7 @@ export function MockInterviewPage({
             placeholder={
               session.status === 'completed'
                 ? '本场已答完，请点击右上角交卷批改'
-                : '输入作答内容（Ctrl + Enter 提交）…'
+                : '输入作答内容（Ctrl + Enter 提交，也可点「语音」口述）…'
             }
             disabled={session.status === 'completed' || session.status === 'evaluated'}
             value={answerDraft}
@@ -1029,6 +1338,18 @@ export function MockInterviewPage({
           />
           <div className="action-row" style={{ justifyContent: 'space-between' }}>
             <div className="action-row">
+              {useAsrApi ? (
+                <VoiceInputButton
+                  modelConfig={modelConfig}
+                  language={asrLanguage}
+                  disabled={session.status === 'completed' || session.status === 'evaluated' || Boolean(busyAction)}
+                  title="口述作答：点击开始录音，再点一次转成文字"
+                  onError={(msg) => pushNotice(msg)}
+                  onText={(text) =>
+                    setAnswerDraft((prev) => (prev.trim() ? `${prev.trim()}\n${text}` : text))
+                  }
+                />
+              ) : null}
               {mode === 'practice' ? (
                 <>
                   <button
@@ -1043,7 +1364,7 @@ export function MockInterviewPage({
                   <button
                     type="button"
                     className="btn btn-ghost"
-                    disabled={session.status === 'completed' || Boolean(busyAction)}
+                    disabled={session.status === 'completed' || Boolean(busyAction) || Boolean(audioPrimingTurnId)}
                     onClick={handleSkip}
                   >
                     <SkipForward size={14} aria-hidden="true" />
@@ -1066,7 +1387,8 @@ export function MockInterviewPage({
                 !answerDraft.trim() ||
                 session.status === 'completed' ||
                 session.status === 'evaluated' ||
-                Boolean(busyAction)
+                Boolean(busyAction) ||
+                Boolean(audioPrimingTurnId)
               }
               onClick={handleSubmitAnswer}
             >

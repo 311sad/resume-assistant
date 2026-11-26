@@ -48,7 +48,7 @@ export function MistakeBookPage({
   }
 
   return (
-    <div className="review-split view-animate">
+    <div className="review-split view-animate" data-tour="mistakes">
       <aside className="pane" aria-label="错题本列表">
         <div className="pane-toolbar">
           <div className="segmented">

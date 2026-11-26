@@ -44,6 +44,8 @@ export const STAGE_META: StageMeta[] = [
   { key: 'interviewer', label: '模拟面试官', tag: '出题与追问', kind: 'chat' },
   { key: 'evaluator', label: '逐题批改', tag: '评判', kind: 'chat' },
   { key: 'copilot', label: '常驻助手', tag: '流式', kind: 'chat' },
+  { key: 'tts', label: '面试官语音', tag: '朗读', kind: 'tts' },
+  { key: 'asr', label: '语音作答识别', tag: '转写', kind: 'asr' },
   { key: 'embedding', label: '向量化', tag: 'Embedding', kind: 'embedding' },
 ];
 
@@ -133,6 +135,8 @@ export function emptyBindings(): Record<ModelStageKey, string> {
     interviewer: '',
     evaluator: '',
     copilot: '',
+    tts: '',
+    asr: '',
     embedding: '',
   };
 }

@@ -1666,6 +1666,12 @@ const copilotMockLlm = {
   async embed() {
     return { vectors: [], dim: 0, stage: 'embedding' as const, model: 'none', engine: 'stub' as const };
   },
+  async speak() {
+    throw new Error('unit mock: speak 不支持');
+  },
+  async transcribe() {
+    throw new Error('unit mock: transcribe 不支持');
+  },
 };
 
 const copilotServices = {
@@ -2163,6 +2169,12 @@ check(
     },
     async embed() {
       return { vectors: [], dim: 0, stage: 'embedding' as const, model: 'none', engine: 'stub' as const };
+    },
+    async speak() {
+      throw new Error('unit mock: speak 不支持');
+    },
+    async transcribe() {
+      throw new Error('unit mock: transcribe 不支持');
     },
   };
 

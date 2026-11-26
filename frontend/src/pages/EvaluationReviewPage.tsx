@@ -147,7 +147,7 @@ export function EvaluationReviewPage({
   };
 
   return (
-    <div className="interview-shell view-animate">
+    <div className="interview-shell view-animate" data-tour="review">
       {records.length > 0 ? (
         <div className="pane-toolbar">
           <div className="toolbar-group">

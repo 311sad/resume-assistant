@@ -13,6 +13,12 @@ import { ImportPayload, MultimodalImportModal } from './components/MultimodalImp
 import { AssistantDraft, ResumeWorkspacePage } from './pages/ResumeWorkspacePage';
 import { GUIDE_TEXT, PersistentCopilot } from './components/PersistentCopilot';
 import { TopBar } from './components/TopBar';
+import { OnboardingTour } from './onboarding/OnboardingTour';
+import { GuideReplayDialog, OnboardingOfferDialog } from './onboarding/OnboardingDialogs';
+import {
+  hasOnboardingBeenOffered,
+  markOnboardingOffered,
+} from './onboarding/onboardingStore';
 import { applySuggestion, patchLabel } from './domain/diff';
 import { belongsToExemplarDoc, buildExemplarImportRows } from './domain/exemplarDocs';
 import { createEmptyCollection, createExperiencePost } from './domain/experienceCollection';
@@ -223,6 +229,13 @@ export function App() {
   // 本机分区数据只在首屏解析一次，切换数据面时再重新读取
   const usageSeedRef = useRef<ReturnType<typeof loadUsageWorkspace> | null>(null);
   const usageSeed = () => (usageSeedRef.current ??= loadUsageWorkspace(clientId));
+
+  /* ---------------------------------------------------- 首次进入引导 / 示例提示 */
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [onboardingOfferOpen, setOnboardingOfferOpen] = useState(false);
+  const [guideDialogOpen, setGuideDialogOpen] = useState(false);
+  /** 引导统一跑在示例模式；中途退出时回到进入前的数据面 */
+  const onboardingReturnModeRef = useRef<WorkspaceDataMode>('demo');
 
   const [persona, setPersona] = useState<UserPersona>(() => usageSeed().persona);
   const [modelLibrary, setModelLibrary] = useState<ModelProfileLibrary>(readInitialModelLibrary);
@@ -517,19 +530,65 @@ export function App() {
     fn(...args);
   };
 
-  /** 指纹按钮：暗态=示例记录（内置只读快照）；亮起=我的使用记录（本机与服务端分区） */
-  const handleToggleDataMode = () => {
-    const next: WorkspaceDataMode = dataMode === 'demo' ? 'usage' : 'demo';
+  /** 指纹按钮 / 引导流程共用的数据面切换；silent 用于引导内部静默切换 */
+  const applyDataMode = (next: WorkspaceDataMode, options?: { silent?: boolean }) => {
     writeDataMode(next);
     setActiveDataClientId(next === 'demo' ? DEMO_DATA_CLIENT_ID : clientId);
     // 切换过程中先关闭本地写入，水合完成再放开，避免把示例快照落进用户分区
     setLocalWriteEnabled(false);
     setDataMode(next);
-    setModeNotice(
-      next === 'demo'
-        ? '当前是示例模式 · 内置示例记录，改动不影响你的真实数据'
-        : '当前是使用模式 · 你的真实记录，改动写入本机与服务端分区',
-    );
+    if (!options?.silent) {
+      setModeNotice(
+        next === 'demo'
+          ? '当前是示例模式 · 内置示例记录，改动不影响你的真实数据'
+          : '当前是使用模式 · 你的真实记录，改动写入本机与服务端分区',
+      );
+    }
+  };
+
+  const handleToggleDataMode = () => {
+    applyDataMode(dataMode === 'demo' ? 'usage' : 'demo');
+  };
+
+  /* ------------------------------------------------------- 引导：首次进入与重播 */
+
+  // 每个浏览器首次进入时询问是否走一遍引导；看过一次即不再打扰
+  useEffect(() => {
+    if (hasOnboardingBeenOffered()) return;
+    const timer = window.setTimeout(() => {
+      markOnboardingOffered();
+      setOnboardingOfferOpen(true);
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  /** 引导统一在示例模式下进行；结束后再切到使用模式开始真实编辑 */
+  const startOnboarding = () => {
+    onboardingReturnModeRef.current = dataMode;
+    setOnboardingOfferOpen(false);
+    setGuideDialogOpen(false);
+    if (dataMode !== 'demo') applyDataMode('demo', { silent: true });
+    setOnboardingOpen(true);
+  };
+
+  const finishOnboarding = (choice: 'edit' | 'models') => {
+    setOnboardingOpen(false);
+    if (dataMode !== 'usage') applyDataMode('usage');
+    setActiveTab('resume');
+    if (choice === 'models') setModelModalOpen(true);
+  };
+
+  const skipOnboarding = () => {
+    setOnboardingOpen(false);
+    const back = onboardingReturnModeRef.current;
+    if (back !== dataMode) applyDataMode(back, { silent: true });
+  };
+
+  const showTextGuide = () => {
+    setGuideDialogOpen(false);
+    openCopilotPinned();
+    // 纯聊天问答不写业务数据，示例模式下也允许发送
+    handleCopilotSend('系统功能怎么使用？给我一份操作引导');
   };
 
   /** 示例记录被改乱后回到初始快照：重新灌入内置记录 */
@@ -2958,6 +3017,8 @@ export function App() {
               backendLive={backendInfo.live}
               useInterviewerApi={canUseApi('interviewer')}
               useEvaluatorApi={canUseApi('evaluator')}
+              useTtsApi={!isDemoReadOnly && canUseApi('tts')}
+              useAsrApi={!isDemoReadOnly && canUseApi('asr')}
               modelConfig={modelConfig}
               ensureResumeVersionOnServer={async (verId) => {
                 if (isDemoReadOnly) return verId;
@@ -3047,6 +3108,7 @@ export function App() {
           <button
             type="button"
             className="copilot-arc-trigger"
+            data-tour="copilot"
             aria-label="展开右侧 AI 伴学助手"
             title={
               isStrictSessionActive
@@ -3127,8 +3189,12 @@ export function App() {
               pinned={copilotPinned}
               onTogglePin={() => setCopilotPinned((v) => !v)}
               readOnly={isDemoReadOnly}
+              voiceModelConfig={modelConfig}
+              useAsrApi={!isDemoReadOnly && canUseApi('asr')}
+              asrLanguage={modelConfig.asr?.enabledOverride ? modelConfig.asr?.params?.asrLang ?? 'auto' : 'auto'}
               onComposerFocusChange={setCopilotComposerFocused}
               onClose={closeCopilotPod}
+              onOpenGuide={() => setGuideDialogOpen(true)}
             />
           </div>
         </div>
@@ -3158,6 +3224,27 @@ export function App() {
         onOpenModelConfig={() => setModelModalOpen(true)}
         onConfirm={handleConfirmImport}
         onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
+      />
+
+      {/* 首次进入 / 指南重播 / 示例模式提示 / spotlight 引导 */}
+      {onboardingOfferOpen ? (
+        <OnboardingOfferDialog
+          onStart={startOnboarding}
+          onDismiss={() => setOnboardingOfferOpen(false)}
+        />
+      ) : null}
+      <GuideReplayDialog
+        open={guideDialogOpen}
+        onReplay={startOnboarding}
+        onTextGuide={showTextGuide}
+        onClose={() => setGuideDialogOpen(false)}
+      />
+      <OnboardingTour
+        open={onboardingOpen}
+        activeTab={activeTab}
+        onNavigateTab={setActiveTab}
+        onSkip={skipOnboarding}
+        onFinish={finishOnboarding}
       />
 
       {/* 数据面切换提示：仅由指纹按钮触发，2.8s 自动收起 */}

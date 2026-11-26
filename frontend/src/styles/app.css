@@ -7564,3 +7564,105 @@ body,
   background-clip: text;
   color: transparent;
 }
+
+/* ------------------------------------------------------------- 语音（TTS/ASR） */
+.voice-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: var(--space-2xs) var(--space-sm);
+  border: 1px dashed color-mix(in srgb, var(--color-accent) 32%, transparent);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--color-accent) 6%, transparent);
+}
+
+.voice-bar .btn.is-active {
+  color: var(--color-accent);
+}
+
+.voice-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+.voice-slider input[type='range'] {
+  width: 96px;
+}
+
+.voice-replay-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--color-rule);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+  transition: color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+}
+
+.voice-replay-btn:hover {
+  color: var(--color-accent);
+  border-color: var(--color-accent-border);
+}
+
+.voice-input-btn.is-recording {
+  color: var(--color-error);
+  border-color: var(--color-error);
+  animation: voice-recording-pulse 1.4s var(--ease-in-out) infinite;
+}
+
+.voice-spin {
+  animation: voice-spin 0.9s linear infinite;
+}
+
+.voice-preparing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@keyframes voice-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes voice-recording-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-error) 32%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-error) 10%, transparent);
+  }
+}
+
+.voice-error-note {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-2xs);
+  padding: var(--space-2xs) var(--space-xs);
+  border: 1px solid var(--color-warn-border);
+  border-radius: var(--radius-control);
+  background: var(--color-warn-surface);
+  color: var(--color-warn);
+  font-size: var(--text-xs);
+}
+
+.voice-error-note button {
+  flex-shrink: 0;
+  display: inline-flex;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+}

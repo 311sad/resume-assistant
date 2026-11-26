@@ -187,6 +187,7 @@ export function TopBar({
           <button
             type="button"
             className="persona-pill"
+            data-tour="persona"
             onClick={() => {
               setCopyNotice('');
               setPanelOpen((prev) => !prev);
@@ -303,6 +304,7 @@ export function TopBar({
         <button
           type="button"
           className={`btn btn-ghost btn-icon-only fingerprint-btn ${isUsageData ? 'is-active' : 'is-demo'}`}
+          data-tour="fingerprint"
           onClick={onToggleDataMode}
           aria-pressed={isUsageData}
           aria-label={isUsageData ? '切到示例记录' : '切到我的使用记录'}
