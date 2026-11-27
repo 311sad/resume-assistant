@@ -359,16 +359,28 @@ export function EvaluationReviewPage({
 
                 <div className="kv-line">
                   <span className="kv-key">踩中得分</span>
-                  <span style={{ color: 'var(--color-success)' }}>
-                    {selectedQ.evalResult?.hitPoints.join('；') || '无'}
-                  </span>
+                  {selectedQ.evalResult?.hitPoints?.length ? (
+                    <ul className="eval-point-list is-hit">
+                      {selectedQ.evalResult.hitPoints.map((pt, idx) => (
+                        <li key={idx}>{pt}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="eval-point-empty">无</span>
+                  )}
                 </div>
 
                 <div className="kv-line">
                   <span className="kv-key">遗漏失分</span>
-                  <span style={{ color: 'var(--color-error)' }}>
-                    {selectedQ.evalResult?.missedPoints.join('；') || '无明显遗漏'}
-                  </span>
+                  {selectedQ.evalResult?.missedPoints?.length ? (
+                    <ul className="eval-point-list is-miss">
+                      {selectedQ.evalResult.missedPoints.map((pt, idx) => (
+                        <li key={idx}>{pt}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="eval-point-empty">无明显遗漏</span>
+                  )}
                 </div>
 
                 <div className="kv-line">

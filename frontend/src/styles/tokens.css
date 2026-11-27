@@ -99,10 +99,10 @@
   --shadow-modal: inset 0 1px 0 oklch(100% 0 0 / 0.12), 0 36px 80px -24px oklch(5% 0.02 268 / 0.88);
   --shadow-primary: inset 0 1px 0 oklch(100% 0 0 / 0.28);
 
-  /* Typography */
-  --font-display: "Wix Madefor Display", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
-  --font-body: "Wix Madefor Text", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  /* Typography（优先本机高清系统无衬线字体，零外网阻塞） */
+  --font-display: "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", "Consolas", ui-monospace, monospace;
   --tracking-display: -0.022em;
   --display-weight: 600;
 

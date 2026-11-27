@@ -766,117 +766,26 @@ export function ResumeWorkspacePage({
   /* ---------------- 三个模块主内容渲染 ---------------- */
   const renderPaneHeaderActions = (paneId: CanvasPaneId) => {
     if (paneId === 'structured') {
+      const label = `${activeResume.title} · v${activeVersion?.versionNo}`;
       return (
-        <span className="meta-mono">
-          {activeResume.title} · v{activeVersion?.versionNo}
+        <span className="meta-mono pane-resume-meta" title={label}>
+          {label}
         </span>
       );
     }
 
     if (paneId === 'preview') {
-      return (
-        <div className="toolbar-group">
-          <GlassSelect
-            compact
-            style={{ width: 112 }}
-            ariaLabel="切换简历版本"
-            value={activeVersion?.id ?? ''}
-            onChange={onSelectVersion}
-            onDeleteOption={onDeleteVersion}
-            canDeleteOption={() => versions.length > 1}
-            options={versions.map((ver, idx) => ({
-              value: ver.id,
-              label: `v${ver.versionNo} ${idx === versions.length - 1 ? '当前' : '历史'}`,
-            }))}
-          />
-
-          <button
-            type="button"
-            className={`btn btn-compact ${compareMode ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setCompareMode((v) => !v)}
-            disabled={versions.length < 2}
+      if (!compareMode && previewMode === 'rich') {
+        return (
+          <span
+            className={previewPages > 1 ? 'chip chip-warn' : 'meta-mono'}
+            title="按 A4 比例预估页数"
           >
-            <GitCompare size={13} aria-hidden="true" />
-            <span>对比</span>
-          </button>
-
-          {!compareMode ? (
-            <>
-              {previewMode === 'rich' ? (
-                <span
-                  className={previewPages > 1 ? 'chip chip-warn' : 'meta-mono'}
-                  title="按 A4 比例预估页数"
-                >
-                  {previewPages} 页
-                </span>
-              ) : null}
-              <button
-                type="button"
-                className="btn btn-compact btn-ghost"
-                onClick={() => setPreviewMode((m) => (m === 'rich' ? 'md' : 'rich'))}
-                title={previewMode === 'rich' ? '切换为 Markdown 源码' : '切换为富文本模板'}
-              >
-                {previewMode === 'rich' ? (
-                  <>
-                    <Code2 size={13} aria-hidden="true" />
-                    <span>MD</span>
-                  </>
-                ) : (
-                  <>
-                    <Eye size={13} aria-hidden="true" />
-                    <span>富文本</span>
-                  </>
-                )}
-              </button>
-            </>
-          ) : (
-            <GlassSelect
-              compact
-              style={{ width: 116 }}
-              ariaLabel="选择对比基准版本"
-              value={baseline?.id ?? ''}
-              onChange={setBaselineId}
-              options={baselineOptions.map((ver) => ({
-                value: ver.id,
-                label: `基准 v${ver.versionNo}`,
-              }))}
-            />
-          )}
-
-          <button
-            type="button"
-            className="btn btn-compact btn-ghost"
-            onClick={onSaveAsNewVersion}
-            title="将当前正在编辑的内容保存为一个新版本"
-          >
-            <BookmarkPlus size={13} aria-hidden="true" />
-            <span>保存为新版本</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-compact btn-ghost"
-            title="导出 Markdown（含 AI 辅助生成标识）"
-            onClick={() => {
-              if (!activeVersion) return;
-              const notice =
-                '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
-              const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
-                type: 'text/markdown;charset=utf-8',
-              });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
-              a.click();
-              URL.revokeObjectURL(url);
-            }}
-          >
-            <Download size={13} aria-hidden="true" />
-            <span>导出</span>
-          </button>
-        </div>
-      );
+            {previewPages} 页
+          </span>
+        );
+      }
+      return null;
     }
 
     return (
@@ -924,7 +833,104 @@ export function ResumeWorkspacePage({
 
     if (paneId === 'preview') {
       return (
-        <div key={`prev-${activeResume.id}-${previewMode}`} className="pane-scroll">
+        <>
+          <div className="pane-preview-bar" role="toolbar" aria-label="简历预览操作">
+            <div className="pane-preview-bar-group">
+              <GlassSelect
+                compact
+                style={{ width: 108 }}
+                ariaLabel="切换简历版本"
+                value={activeVersion?.id ?? ''}
+                onChange={onSelectVersion}
+                onDeleteOption={onDeleteVersion}
+                canDeleteOption={() => versions.length > 1}
+                options={versions.map((ver, idx) => ({
+                  value: ver.id,
+                  label: `v${ver.versionNo} ${idx === versions.length - 1 ? '当前' : '历史'}`,
+                }))}
+              />
+
+              <button
+                type="button"
+                className={`btn btn-compact ${compareMode ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setCompareMode((v) => !v)}
+                disabled={versions.length < 2}
+              >
+                <GitCompare size={13} aria-hidden="true" />
+                <span>对比</span>
+              </button>
+
+              {!compareMode ? (
+                <button
+                  type="button"
+                  className="btn btn-compact btn-ghost"
+                  onClick={() => setPreviewMode((m) => (m === 'rich' ? 'md' : 'rich'))}
+                  title={previewMode === 'rich' ? '切换为 Markdown 源码' : '切换为富文本模板'}
+                >
+                  {previewMode === 'rich' ? (
+                    <>
+                      <Code2 size={13} aria-hidden="true" />
+                      <span>MD</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye size={13} aria-hidden="true" />
+                      <span>富文本</span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <GlassSelect
+                  compact
+                  style={{ width: 108 }}
+                  ariaLabel="选择对比基准版本"
+                  value={baseline?.id ?? ''}
+                  onChange={setBaselineId}
+                  options={baselineOptions.map((ver) => ({
+                    value: ver.id,
+                    label: `基准 v${ver.versionNo}`,
+                  }))}
+                />
+              )}
+            </div>
+
+            <div className="pane-preview-bar-group">
+              <button
+                type="button"
+                className="btn btn-compact btn-ghost"
+                onClick={onSaveAsNewVersion}
+                title="将当前正在编辑的内容保存为一个新版本"
+              >
+                <BookmarkPlus size={13} aria-hidden="true" />
+                <span>存为新版</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-compact btn-ghost"
+                title="导出 Markdown（含 AI 辅助生成标识）"
+                onClick={() => {
+                  if (!activeVersion) return;
+                  const notice =
+                    '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
+                  const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
+                    type: 'text/markdown;charset=utf-8',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <Download size={13} aria-hidden="true" />
+                <span>导出</span>
+              </button>
+            </div>
+          </div>
+
+          <div key={`prev-${activeResume.id}-${previewMode}`} className="pane-scroll">
           {compareMode ? (
             <div className="diff-list">
               <div className="list-head">
@@ -957,7 +963,8 @@ export function ResumeWorkspacePage({
               readOnly
             />
           )}
-        </div>
+          </div>
+        </>
       );
     }
 

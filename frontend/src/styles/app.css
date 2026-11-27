@@ -368,6 +368,8 @@ body,
   color: var(--color-ink-2);
   font-size: var(--text-md);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition:
     border-color var(--dur-micro) var(--ease-out),
@@ -537,6 +539,8 @@ body,
   color: var(--color-ink-2);
   font-size: var(--text-sm);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -695,8 +699,7 @@ body,
   flex-wrap: nowrap;
 }
 
-/* 三栏及各页内滚动区统一隐藏显眼的滚动条：滚轮/触控/键盘滚动能力不变，
-   与 .nav-tabs、.module-anchor-strip 既有做法同一口径 */
+/* 各页主滚动区使用细而克制的主题滚动条，既保持简洁又保留滚动位置感知 */
 .pane-scroll,
 .page-container,
 .exam-feed,
@@ -705,7 +708,8 @@ body,
 .bagu-main,
 .modal-body,
 .module-popover-body {
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: oklch(40% 0.018 268 / 0.5) transparent;
 }
 
 .pane-scroll::-webkit-scrollbar,
@@ -716,7 +720,42 @@ body,
 .bagu-main::-webkit-scrollbar,
 .modal-body::-webkit-scrollbar,
 .module-popover-body::-webkit-scrollbar {
-  display: none;
+  width: 6px;
+  height: 6px;
+}
+
+.pane-scroll::-webkit-scrollbar-track,
+.page-container::-webkit-scrollbar-track,
+.exam-feed::-webkit-scrollbar-track,
+.copilot-messages::-webkit-scrollbar-track,
+.bagu-tree::-webkit-scrollbar-track,
+.bagu-main::-webkit-scrollbar-track,
+.modal-body::-webkit-scrollbar-track,
+.module-popover-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.pane-scroll::-webkit-scrollbar-thumb,
+.page-container::-webkit-scrollbar-thumb,
+.exam-feed::-webkit-scrollbar-thumb,
+.copilot-messages::-webkit-scrollbar-thumb,
+.bagu-tree::-webkit-scrollbar-thumb,
+.bagu-main::-webkit-scrollbar-thumb,
+.modal-body::-webkit-scrollbar-thumb,
+.module-popover-body::-webkit-scrollbar-thumb {
+  background: oklch(40% 0.018 268 / 0.45);
+  border-radius: 999px;
+}
+
+.pane-scroll::-webkit-scrollbar-thumb:hover,
+.page-container::-webkit-scrollbar-thumb:hover,
+.exam-feed::-webkit-scrollbar-thumb:hover,
+.copilot-messages::-webkit-scrollbar-thumb:hover,
+.bagu-tree::-webkit-scrollbar-thumb:hover,
+.bagu-main::-webkit-scrollbar-thumb:hover,
+.modal-body::-webkit-scrollbar-thumb:hover,
+.module-popover-body::-webkit-scrollbar-thumb:hover {
+  background: oklch(54% 0.024 268 / 0.72);
 }
 
 .pane-scroll {
@@ -1199,6 +1238,8 @@ body,
   border-radius: var(--radius-pill);
   font-size: var(--text-xs);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--color-paper-3);
   color: var(--color-ink-2);
 }
@@ -1273,15 +1314,54 @@ body,
 
 .kv-line {
   display: grid;
-  grid-template-columns: 68px minmax(0, 1fr);
-  gap: var(--space-xs);
+  grid-template-columns: 74px minmax(0, 1fr);
+  gap: var(--space-sm);
   font-size: var(--text-sm);
+  line-height: 1.72;
   color: var(--color-ink-2);
 }
 
 .kv-key {
   font-weight: 600;
   color: var(--color-ink);
+}
+
+.eval-point-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--color-ink);
+  line-height: 1.72;
+}
+
+.eval-point-list li {
+  position: relative;
+  padding-left: 16px;
+}
+
+.eval-point-list li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.62em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.eval-point-list.is-hit li::before {
+  background: var(--color-success);
+}
+
+.eval-point-list.is-miss li::before {
+  background: var(--color-error);
+}
+
+.eval-point-empty {
+  color: var(--color-muted);
 }
 
 .risk-banner {
@@ -1531,6 +1611,58 @@ body,
   grid-template-columns: 310px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
+}
+
+.review-split > section.pane > .pane-scroll .diff-list {
+  max-width: 820px;
+  margin-inline: auto;
+  width: 100%;
+}
+
+.mistake-nav-title {
+  font-size: var(--text-sm);
+  color: var(--color-ink);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mistake-answer-body {
+  line-height: 1.78;
+  color: var(--color-ink-2);
+}
+
+.mistake-answer-turns {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mistake-answer-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--color-paper-deep);
+  border: var(--rule-hair) solid var(--color-rule);
+}
+
+.mistake-answer-turn p {
+  margin: 0;
+  max-width: none;
+  line-height: 1.75;
+  color: var(--color-ink-2);
+}
+
+.mistake-turn-badge {
+  align-self: flex-start;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-accent);
+  letter-spacing: 0.02em;
 }
 
 .question-nav-item {
@@ -3200,7 +3332,7 @@ body,
 
 .module-popover-heading {
   padding: 0 6px;
-  font-size: 0.7rem;
+  font-size: 12px;
   font-weight: 600;
   color: var(--color-muted);
   letter-spacing: 0.03em;
@@ -3447,28 +3579,36 @@ body,
   gap: var(--space-lg);
 }
 
+.resume-sheet > :not(.sheet-page-break) {
+  position: relative;
+  z-index: 1;
+}
+
 .sheet-page-break {
   position: absolute;
   left: 0;
   right: 0;
   height: 0;
-  border-top: 1px dashed color-mix(in srgb, var(--color-accent-2) 55%, transparent);
+  border-top: 1px dashed color-mix(in srgb, var(--color-accent-2) 28%, transparent);
   pointer-events: none;
-  z-index: 2;
+  z-index: 0;
 }
 
 .sheet-page-break-tag {
   position: absolute;
-  right: var(--space-sm);
-  top: -10px;
-  padding: 1px 6px;
+  right: -14px;
+  top: 0;
+  transform: translateY(-50%);
+  padding: 0 5px;
   border-radius: var(--radius-pill);
-  background: var(--color-paper-doc);
-  border: var(--rule-hair) solid color-mix(in srgb, var(--color-accent-2) 45%, transparent);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid color-mix(in srgb, var(--color-accent-2) 38%, transparent);
   color: var(--color-accent-2);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.4;
+  white-space: nowrap;
+  z-index: 2;
 }
 
 .page-shot {
@@ -3879,7 +4019,7 @@ body,
 .bagu-tree-count {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--color-muted);
 }
@@ -4166,6 +4306,30 @@ body,
 .copilot-drawer-close,
 .copilot-scrim {
   display: none;
+}
+
+/* 主流 13–15 寸笔记本区间：取消 1fr auto 1fr 硬等分，避免右侧画像胶囊与居中导航碰撞折行 */
+@media (max-width: 1480px) {
+  .topbar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 12px;
+    padding-inline: 18px;
+  }
+  .nav-tab {
+    padding-inline: 14px;
+    font-size: var(--text-sm);
+  }
+  .persona-pill {
+    padding-inline: 12px;
+    font-size: var(--text-sm);
+  }
+  .persona-role-text {
+    max-width: 112px;
+  }
+  .topbar .btn {
+    padding-inline: 12px;
+    font-size: var(--text-sm);
+  }
 }
 
 @media (max-width: 72rem) {
@@ -5418,7 +5582,7 @@ body,
   border-bottom: var(--rule-hair) solid var(--color-rule);
   flex-shrink: 0;
   cursor: grab;
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 /* 顶部 1px 高光折射边 */
@@ -5507,6 +5671,35 @@ body,
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1;
+  justify-content: flex-end;
+}
+
+.pane-resume-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pane-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  background: var(--color-paper-2);
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+  flex-shrink: 0;
+}
+
+.pane-preview-bar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
 }
 
 .pane-layout-controls {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
 import {
   api,
@@ -8,8 +8,7 @@ import {
   streamCopilot,
   type BackendProbeInfo,
 } from './api/client';
-import { ModelConfigModal } from './components/ModelConfigModal';
-import { ImportPayload, MultimodalImportModal } from './components/MultimodalImportModal';
+import type { ImportPayload } from './components/MultimodalImportModal';
 import { AssistantDraft, ResumeWorkspacePage } from './pages/ResumeWorkspacePage';
 import { GUIDE_TEXT, PersistentCopilot } from './components/PersistentCopilot';
 import { TopBar } from './components/TopBar';
@@ -68,10 +67,26 @@ import {
   INITIAL_TARGET_JDS,
   createBlankResumeDocument,
 } from './data/mockSeed';
-import { EvaluationReviewPage } from './pages/EvaluationReviewPage';
-import { KnowledgeCenterPage } from './pages/KnowledgeCenterPage';
-import { MistakeBookPage } from './pages/MistakeBookPage';
-import { InterviewLaunchPreset, MockInterviewPage } from './pages/MockInterviewPage';
+import type { InterviewLaunchPreset } from './pages/MockInterviewPage';
+
+const ModelConfigModal = lazy(() =>
+  import('./components/ModelConfigModal').then((m) => ({ default: m.ModelConfigModal })),
+);
+const MultimodalImportModal = lazy(() =>
+  import('./components/MultimodalImportModal').then((m) => ({ default: m.MultimodalImportModal })),
+);
+const EvaluationReviewPage = lazy(() =>
+  import('./pages/EvaluationReviewPage').then((m) => ({ default: m.EvaluationReviewPage })),
+);
+const KnowledgeCenterPage = lazy(() =>
+  import('./pages/KnowledgeCenterPage').then((m) => ({ default: m.KnowledgeCenterPage })),
+);
+const MistakeBookPage = lazy(() =>
+  import('./pages/MistakeBookPage').then((m) => ({ default: m.MistakeBookPage })),
+);
+const MockInterviewPage = lazy(() =>
+  import('./pages/MockInterviewPage').then((m) => ({ default: m.MockInterviewPage })),
+);
 import {
   AnalysisMode,
   AnalysisProgressState,
@@ -2976,8 +2991,15 @@ export function App() {
             />
           ) : null}
 
-          {activeTab === 'knowledge' ? (
-            <KnowledgeCenterPage
+          <Suspense
+            fallback={
+              <div className="page-container">
+                <div className="empty-state">正在加载页面…</div>
+              </div>
+            }
+          >
+            {activeTab === 'knowledge' ? (
+              <KnowledgeCenterPage
               exemplars={exemplars}
               onToggleExemplarDoc={guardWrite((docId, nextEnabled) => {
                 setExemplars((prev) =>
@@ -3150,6 +3172,7 @@ export function App() {
               })}
             />
           ) : null}
+          </Suspense>
         </main>
 
         {/* 右侧镜像半圆 AI 助手能量舱（与左侧简历半圆对称，不挤压主画布宽度） */}
@@ -3255,31 +3278,39 @@ export function App() {
         </div>
       </div>
 
-      <ModelConfigModal
-        open={modelModalOpen}
-        library={modelLibrary}
-        onSave={handleSaveModelLibrary}
-        onClearStoredKeys={handleClearStoredKeys}
-        onEmbeddingsSynced={() => void refreshKnowledgeFromBackend()}
-        onClose={() => setModelModalOpen(false)}
-      />
+      {modelModalOpen ? (
+        <Suspense fallback={null}>
+          <ModelConfigModal
+            open={modelModalOpen}
+            library={modelLibrary}
+            onSave={handleSaveModelLibrary}
+            onClearStoredKeys={handleClearStoredKeys}
+            onEmbeddingsSynced={() => void refreshKnowledgeFromBackend()}
+            onClose={() => setModelModalOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
-      <MultimodalImportModal
-        key={importModalState.target}
-        open={importModalState.open}
-        targetLabel={importModalState.target}
-        initialSampleMd={importSample.md}
-        defaultFileName={importSample.fileName}
-        defaultJobRole={persona.targetRole || 'AI Agent 开发'}
-        needsJobRole={importModalState.target !== '个人简历' && importModalState.target !== '新简历'}
-        backendLive={backendInfo.live}
-        canUseVisionApi={canUseApi('vision_ocr')}
-        canUseExtractApi={canUseApi('resume_analysis')}
-        modelConfig={modelConfig}
-        onOpenModelConfig={() => setModelModalOpen(true)}
-        onConfirm={handleConfirmImport}
-        onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
-      />
+      {importModalState.open ? (
+        <Suspense fallback={null}>
+          <MultimodalImportModal
+            key={importModalState.target}
+            open={importModalState.open}
+            targetLabel={importModalState.target}
+            initialSampleMd={importSample.md}
+            defaultFileName={importSample.fileName}
+            defaultJobRole={persona.targetRole || 'AI Agent 开发'}
+            needsJobRole={importModalState.target !== '个人简历' && importModalState.target !== '新简历'}
+            backendLive={backendInfo.live}
+            canUseVisionApi={canUseApi('vision_ocr')}
+            canUseExtractApi={canUseApi('resume_analysis')}
+            modelConfig={modelConfig}
+            onOpenModelConfig={() => setModelModalOpen(true)}
+            onConfirm={handleConfirmImport}
+            onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
+          />
+        </Suspense>
+      ) : null}
 
       {/* 首次进入 / 指南重播 / 示例模式提示 / spotlight 引导 */}
       {onboardingOfferOpen ? (

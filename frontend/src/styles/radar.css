@@ -251,11 +251,25 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: oklch(40% 0.018 268 / 0.5) transparent;
 }
 
 .radar-feed-list::-webkit-scrollbar {
-  display: none;
+  width: 6px;
+}
+
+.radar-feed-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.radar-feed-list::-webkit-scrollbar-thumb {
+  background: oklch(40% 0.018 268 / 0.45);
+  border-radius: 999px;
+}
+
+.radar-feed-list::-webkit-scrollbar-thumb:hover {
+  background: oklch(54% 0.024 268 / 0.72);
 }
 
 .radar-job-card {
@@ -463,11 +477,25 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: oklch(40% 0.018 268 / 0.5) transparent;
 }
 
 .radar-detail-scroll::-webkit-scrollbar {
-  display: none;
+  width: 6px;
+}
+
+.radar-detail-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.radar-detail-scroll::-webkit-scrollbar-thumb {
+  background: oklch(40% 0.018 268 / 0.45);
+  border-radius: 999px;
+}
+
+.radar-detail-scroll::-webkit-scrollbar-thumb:hover {
+  background: oklch(54% 0.024 268 / 0.72);
 }
 
 .radar-detail-head {
@@ -669,6 +697,103 @@
 @keyframes radar-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 1400px), (max-height: 820px) {
+  .radar-shell {
+    gap: 10px;
+    padding: 10px 16px 12px;
+  }
+
+  .radar-filter {
+    gap: 8px;
+    padding: 9px 12px;
+  }
+
+  .radar-channels {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: none;
+  }
+
+  .radar-channels::-webkit-scrollbar {
+    display: none;
+  }
+
+  .radar-channel-pill {
+    height: 28px;
+    padding-inline: 10px;
+    flex-shrink: 0;
+  }
+
+  .radar-queue-pill {
+    height: 28px;
+    padding-inline: 10px;
+  }
+
+  .radar-search {
+    width: 240px;
+    height: 32px;
+  }
+
+  .radar-shell select.select-compact,
+  .radar-toggle {
+    height: 32px;
+  }
+
+  .radar-workspace {
+    grid-template-columns: minmax(300px, 370px) minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .radar-feed-head {
+    padding: 9px 12px;
+  }
+
+  .radar-feed-list {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .radar-job-card {
+    gap: 7px;
+    padding: 11px 13px;
+  }
+
+  .radar-detail-scroll {
+    padding: 16px 18px 14px;
+    gap: 12px;
+  }
+
+  .radar-detail-head {
+    gap: 6px;
+    padding-bottom: 10px;
+  }
+
+  .radar-detail-title-row h2 {
+    font-size: var(--text-lg);
+  }
+
+  .radar-intel-card {
+    padding: 10px 12px;
+    gap: 6px;
+  }
+
+  .radar-jd {
+    padding: 14px 16px;
+  }
+
+  .radar-detail-footer {
+    padding: 8px 14px;
+    gap: 6px;
+  }
+
+  .radar-footer-actions .btn {
+    height: 32px;
+    padding-inline: 10px;
+    font-size: var(--text-xs);
   }
 }
 

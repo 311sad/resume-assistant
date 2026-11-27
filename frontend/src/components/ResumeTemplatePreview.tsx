@@ -334,7 +334,7 @@ export function ResumeTemplatePreview({
           aria-hidden="true"
         >
           <span className="sheet-page-break-tag">
-            P{idx + 1} / P{idx + 2}
+            P{idx + 1}/P{idx + 2}
           </span>
         </div>
       ))}

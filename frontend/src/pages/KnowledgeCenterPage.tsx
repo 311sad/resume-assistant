@@ -534,8 +534,8 @@ export function KnowledgeCenterPage({
                   <thead>
                     <tr>
                       <th>题目</th>
-                      {!baguSelection ? <th style={{ width: 150 }}>分组</th> : null}
-                      <th style={{ width: 210 }}>出处</th>
+                      {!baguSelection ? <th style={{ width: 204 }}>分组</th> : null}
+                      <th style={{ width: 230 }}>出处</th>
                       {baguSearch ? <th style={{ width: 130 }}>相关度</th> : null}
                     </tr>
                   </thead>
@@ -583,7 +583,7 @@ export function KnowledgeCenterPage({
                             ) : null}
                           </td>
                           {!baguSelection ? (
-                            <td style={{ width: 150 }}>
+                            <td style={{ width: 204, whiteSpace: 'nowrap' }}>
                               <span className="meta-mono">{chunk.category}</span>
                             </td>
                           ) : null}

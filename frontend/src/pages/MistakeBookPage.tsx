@@ -10,6 +10,26 @@ const FLAG_LABEL: Record<string, string> = {
   asked_copilot: '向助手求助过',
 };
 
+function formatMistakeTime(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 将「当时作答」中按 ` / ` 或换行拼接的多轮回答拆分成可读段落 */
+function splitAnswerSegments(raw: string): string[] {
+  const text = (raw || '').trim();
+  if (!text) return [];
+  const byTurn = text
+    .split(/\s+\/\s+|\n+/)
+    .map((seg) => seg.trim())
+    .filter(Boolean);
+  return byTurn.length > 0 ? byTurn : [text];
+}
+
 interface MistakeBookPageProps {
   mistakes: MistakeItem[];
   baguChunks: BaguChunk[];
@@ -88,9 +108,11 @@ export function MistakeBookPage({
                 <span className={`chip ${item.masteryStatus === 'mastered' ? 'chip-success' : 'chip-warn'}`}>
                   {item.masteryStatus === 'mastered' ? '已掌握' : `${item.score} / ${item.maxScore}`}
                 </span>
-                <span className="meta-mono">{item.createdAt}</span>
+                <span className="meta-mono">{formatMistakeTime(item.createdAt)}</span>
               </div>
-              <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-ink)' }}>{item.mainQuestion}</div>
+              <div className="mistake-nav-title" title={item.mainQuestion}>
+                {item.mainQuestion}
+              </div>
               <span className="meta-mono">{item.skillName}</span>
             </button>
           ))}
@@ -134,17 +156,32 @@ export function MistakeBookPage({
                   <span className="diff-section-name">{current.mainQuestion}</span>
                   <div className="kv-line">
                     <span className="kv-key">当时作答</span>
-                    <span>{current.userAnswerSummary}</span>
+                    {(() => {
+                      const segments = splitAnswerSegments(current.userAnswerSummary);
+                      if (segments.length <= 1) {
+                        return <div className="mistake-answer-body">{segments[0] ?? '无作答记录'}</div>;
+                      }
+                      return (
+                        <div className="mistake-answer-turns">
+                          {segments.map((seg, idx) => (
+                            <div key={idx} className="mistake-answer-turn">
+                              <span className="mistake-turn-badge">
+                                {idx === 0 ? '主问作答' : `追问 ${idx}`}
+                              </span>
+                              <p>{seg}</p>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="kv-line">
                     <span className="kv-key">失分归因</span>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2xs)' }}>
+                    <ul className="eval-point-list is-miss">
                       {current.deductionReasons.map((r, i) => (
-                        <span key={i} style={{ color: 'var(--color-error)' }}>
-                          {i + 1}. {r}
-                        </span>
+                        <li key={i}>{r}</li>
                       ))}
-                    </div>
+                    </ul>
                   </div>
                   <div className="kv-line">
                     <span className="kv-key">八股整块参考</span>

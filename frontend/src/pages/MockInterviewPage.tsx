@@ -1193,10 +1193,16 @@ export function MockInterviewPage({
                       ariaLabelledBy="setup-resume-ver-label"
                       value={selectedVersionId}
                       onChange={setSelectedVersionId}
-                      options={versions.map((v) => ({
-                        value: v.id,
-                        label: `v${v.versionNo} ${v.label}`,
-                      }))}
+                      options={versions.map((v) => {
+                        const prefix = `v${v.versionNo}`;
+                        const trimmed = v.label.trim();
+                        return {
+                          value: v.id,
+                          label: trimmed.toLowerCase().startsWith(prefix.toLowerCase())
+                            ? trimmed
+                            : `${prefix} ${trimmed}`,
+                        };
+                      })}
                     />
                   </div>
 
