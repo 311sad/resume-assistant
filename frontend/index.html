@@ -6,6 +6,18 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Vernier</title>
     <meta name="description" content="AI Agent 求职简历诊断、版本管理与靶向模拟面试工作台" />
+    <script>
+      (function () {
+        try {
+          var p = localStorage.getItem('vernier_theme_pref') || 'dark';
+          var r = p === 'system'
+            ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+            : (p === 'light' ? 'light' : 'dark');
+          document.documentElement.dataset.theme = r;
+          document.documentElement.dataset.themePref = p;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

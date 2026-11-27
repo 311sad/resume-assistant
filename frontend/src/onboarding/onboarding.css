@@ -30,7 +30,7 @@
   border-radius: var(--radius-card);
   border: var(--rule-hair) solid var(--color-accent-border);
   background:
-    radial-gradient(120% 140% at 100% 0%, oklch(30% 0.06 274 / 0.55), transparent 60%),
+    radial-gradient(120% 140% at 100% 0%, color-mix(in oklch, var(--color-accent-soft) 72%, transparent), transparent 60%),
     var(--color-paper-2);
   box-shadow: var(--shadow-modal);
   color: var(--color-ink);
@@ -41,7 +41,7 @@
 .tour-card.is-center {
   border-color: var(--color-rule-strong);
   background:
-    radial-gradient(120% 140% at 100% 0%, oklch(32% 0.07 274 / 0.5), transparent 62%),
+    radial-gradient(120% 140% at 100% 0%, color-mix(in oklch, var(--color-accent-soft) 65%, transparent), transparent 62%),
     var(--color-paper-2);
 }
 

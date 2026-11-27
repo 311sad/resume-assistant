@@ -99,6 +99,54 @@
   --shadow-modal: inset 0 1px 0 oklch(100% 0 0 / 0.12), 0 36px 80px -24px oklch(5% 0.02 268 / 0.88);
   --shadow-primary: inset 0 1px 0 oklch(100% 0 0 / 0.28);
 
+  /* Semantic Chrome, Surfaces, Glow & Scrollbars (Dark Dusk defaults) */
+  --ambient-opacity: 1;
+  --surface-topbar: oklch(13.5% 0.014 268 / 0.84);
+  --surface-nav-island: oklch(15.5% 0.016 268 / 0.82);
+  --nav-island-border: oklch(50% 0.035 268 / 0.45);
+  --shadow-nav-island: 0 6px 24px -8px oklch(4% 0.02 268 / 0.72), inset 0 1px 0 oklch(100% 0 0 / 0.06);
+  --nav-slider-bg: linear-gradient(180deg, oklch(58% 0.14 274 / 0.28) 0%, oklch(52% 0.14 274 / 0.18) 100%);
+  --nav-slider-border: oklch(76% 0.12 274 / 0.48);
+  --nav-slider-shadow: 0 0 18px -4px oklch(64% 0.15 274 / 0.44);
+  --surface-nav-hover: oklch(28% 0.02 268 / 0.5);
+
+  --brand-mark-bg: linear-gradient(155deg, oklch(25% 0.024 270 / 0.92), oklch(15% 0.018 268 / 0.96));
+  --brand-mark-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.16), inset 0 0 0 1px oklch(77% 0.10 274 / 0.18), 0 4px 12px -4px oklch(8% 0.02 268 / 0.7), 0 0 14px -4px oklch(74% 0.12 274 / 0.32);
+
+  --surface-pane: oklch(15.5% 0.014 268 / 0.84);
+  --surface-pane-doc: oklch(17% 0.015 268 / 0.9);
+  --surface-pane-header: linear-gradient(180deg, oklch(24% 0.02 270 / 0.65) 0%, oklch(17.5% 0.016 268 / 0.88) 100%);
+  --glow-pane-top: oklch(80% 0.11 274 / 0.35);
+  --glow-pane-top-active: oklch(82% 0.12 274 / 0.85);
+
+  --surface-panel-inset: oklch(14% 0.016 268 / 0.85);
+  --surface-floating-card: oklch(19% 0.016 268 / 0.88);
+  --surface-popover: oklch(16% 0.018 268 / 0.97);
+  --surface-chip-subtle: oklch(22% 0.018 268 / 0.55);
+  --shadow-floating: 0 18px 48px -12px oklch(4% 0.02 268 / 0.88);
+
+  --surface-jd-capsule: oklch(17.5% 0.016 268 / 0.72);
+  --surface-jd-active: linear-gradient(135deg, oklch(24% 0.045 156 / 0.34) 0%, oklch(17.5% 0.016 268 / 0.78) 65%);
+  --border-jd-active: oklch(72% 0.14 156 / 0.45);
+  --shadow-jd-active: 0 0 22px -8px oklch(66% 0.14 156 / 0.28);
+
+  --surface-copilot-shell: radial-gradient(circle at 96% 8%, oklch(52% 0.13 274 / 0.24) 0%, transparent 52%), radial-gradient(circle at 8% 94%, oklch(42% 0.10 274 / 0.18) 0%, transparent 50%), oklch(15% 0.017 268 / 0.95);
+  --border-copilot-shell: oklch(74% 0.11 274 / 0.42);
+  --shadow-copilot-shell: -18px 18px 54px -10px oklch(4% 0.02 268 / 0.92), 0 0 36px -8px oklch(62% 0.14 274 / 0.28), inset 0 1px 0 oklch(100% 0 0 / 0.10);
+  --surface-copilot-head: linear-gradient(180deg, oklch(28% 0.05 274 / 0.42) 0%, oklch(17.5% 0.018 268 / 0.84) 100%);
+  --surface-copilot-composer: linear-gradient(180deg, oklch(20% 0.02 270 / 0.72) 0%, oklch(16.5% 0.016 268 / 0.92) 100%);
+  --surface-copilot-msg: oklch(21.5% 0.018 268 / 0.78);
+  --surface-copilot-rail: oklch(16% 0.016 268 / 0.72);
+  --surface-copilot-pill-active: linear-gradient(135deg, oklch(32% 0.065 274 / 0.85) 0%, oklch(24% 0.036 270 / 0.92) 100%);
+
+  --edge-trigger-bg: radial-gradient(circle at 28% 30%, oklch(34% 0.09 274 / 0.95) 0%, oklch(24% 0.05 274 / 0.96) 58%, oklch(16% 0.025 268 / 0.98) 100%);
+  --edge-trigger-ink: oklch(94% 0.04 274);
+  --edge-trigger-border: oklch(76% 0.11 274 / 0.58);
+  --edge-trigger-shadow: 0 8px 24px -8px oklch(6% 0.02 268 / 0.82), 0 0 18px -4px oklch(64% 0.15 274 / 0.44);
+
+  --scrollbar-thumb: oklch(40% 0.018 268 / 0.45);
+  --scrollbar-thumb-hover: oklch(54% 0.024 268 / 0.72);
+
   /* Typography（优先本机高清系统无衬线字体，零外网阻塞） */
   --font-display: "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
   --font-body: "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
@@ -128,4 +176,109 @@
   --site-space: 1;
   --site-type: 1;
   --site-motion: 1;
+}
+
+/* ==========================================================================
+   Architectural Paper Light Theme（建筑纸面浅色主题）
+   同源语义 Token 反转：低眩光冷灰白桌布 + 纯纸白 A4 纸张 + 1px 发丝边框 + 轻冷灰投影
+   ========================================================================== */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Paper Surfaces */
+  --color-paper-deep: oklch(93.8% 0.006 265);
+  --color-paper: oklch(96.6% 0.004 265);
+  --color-paper-doc: oklch(99.8% 0.002 85);
+  --color-paper-2: oklch(99.2% 0.002 265);
+  --color-paper-3: oklch(96.8% 0.005 265);
+  --color-paper-hover: oklch(94.6% 0.007 265);
+
+  /* Soft High-Contrast Slate Inks（严守 WCAG AA ≥ 4.5:1） */
+  --color-ink: oklch(22% 0.018 268);
+  --color-ink-2: oklch(38% 0.016 264);
+  --color-muted: oklch(49% 0.014 264);
+
+  /* Hairline Rules & Scrim */
+  --color-rule: oklch(89% 0.007 265);
+  --color-rule-strong: oklch(81% 0.010 265);
+  --color-shade: oklch(24% 0.016 268);
+  --color-scrim: oklch(20% 0.016 268 / 0.36);
+
+  /* Calibrated Light Signals */
+  --color-accent: oklch(50% 0.16 272);
+  --color-accent-ink: oklch(99% 0.004 272);
+  --color-accent-hi: oklch(44% 0.16 272);
+  --color-accent-deep: oklch(38% 0.14 272);
+  --color-accent-soft: oklch(94.5% 0.028 272);
+  --color-accent-border: oklch(76% 0.08 272);
+  --color-focus: oklch(52% 0.16 272);
+
+  --color-accent-2: oklch(52% 0.13 58);
+  --color-warn: oklch(52% 0.13 58);
+  --color-warn-surface: oklch(95.5% 0.032 64);
+  --color-warn-border: oklch(80% 0.075 62);
+
+  --color-error: oklch(49% 0.17 22);
+  --color-del-surface: oklch(95.5% 0.024 22);
+  --color-del-border: oklch(81% 0.065 22);
+  --color-success: oklch(43% 0.11 160);
+  --color-add-surface: oklch(95.2% 0.032 160);
+  --color-add-border: oklch(78% 0.065 160);
+  --color-placeholder-surface: oklch(93% 0.048 64);
+  --color-placeholder-ink: oklch(40% 0.06 58);
+
+  /* Paper Elevation（弱光晕，重发丝边框与向下冷灰投影） */
+  --glass: oklch(99.2% 0.002 265 / 0.86);
+  --glass-hi: inset 0 1px 0 oklch(100% 0 0 / 0.9);
+  --shadow-card: 0 1px 2px oklch(24% 0.02 268 / 0.05), 0 12px 28px -20px oklch(24% 0.02 268 / 0.16);
+  --shadow-modal: 0 24px 60px -20px oklch(20% 0.02 268 / 0.26), 0 0 0 1px oklch(84% 0.01 265 / 0.7);
+  --shadow-primary: inset 0 1px 0 oklch(100% 0 0 / 0.22);
+
+  /* Semantic Chrome, Surfaces, Glow & Scrollbars */
+  --ambient-opacity: 0.14;
+  --surface-topbar: oklch(99.2% 0.002 265 / 0.88);
+  --surface-nav-island: oklch(93.8% 0.006 265 / 0.92);
+  --nav-island-border: oklch(85% 0.009 265);
+  --shadow-nav-island: 0 2px 10px -4px oklch(24% 0.02 268 / 0.08), inset 0 1px 0 oklch(100% 0 0 / 0.85);
+  --nav-slider-bg: oklch(100% 0 0);
+  --nav-slider-border: oklch(84% 0.018 272);
+  --nav-slider-shadow: 0 2px 8px -2px oklch(28% 0.03 272 / 0.12);
+  --surface-nav-hover: oklch(97.8% 0.004 265 / 0.9);
+
+  --brand-mark-bg: linear-gradient(155deg, oklch(99.5% 0.004 270), oklch(93% 0.02 272));
+  --brand-mark-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.95), inset 0 0 0 1px oklch(64% 0.09 272 / 0.25), 0 3px 10px -4px oklch(28% 0.03 268 / 0.16);
+
+  --surface-pane: oklch(98.8% 0.003 265 / 0.96);
+  --surface-pane-doc: oklch(95.8% 0.005 265 / 0.96);
+  --surface-pane-header: linear-gradient(180deg, oklch(99.6% 0.002 265) 0%, oklch(97.6% 0.004 265) 100%);
+  --glow-pane-top: oklch(52% 0.12 272 / 0.12);
+  --glow-pane-top-active: oklch(50% 0.16 272 / 0.45);
+
+  --surface-panel-inset: oklch(95.2% 0.005 265);
+  --surface-floating-card: oklch(99.6% 0.002 265);
+  --surface-popover: oklch(99.8% 0.002 265 / 0.98);
+  --surface-chip-subtle: oklch(94.4% 0.006 265);
+  --shadow-floating: 0 14px 36px -14px oklch(24% 0.02 268 / 0.18), 0 2px 8px -2px oklch(24% 0.02 268 / 0.06);
+
+  --surface-jd-capsule: oklch(99.2% 0.002 265);
+  --surface-jd-active: linear-gradient(135deg, oklch(96% 0.026 160) 0%, oklch(99.2% 0.003 265) 65%);
+  --border-jd-active: oklch(76% 0.075 160);
+  --shadow-jd-active: 0 6px 18px -12px oklch(45% 0.10 160 / 0.22);
+
+  --surface-copilot-shell: oklch(99.4% 0.003 265 / 0.98);
+  --border-copilot-shell: oklch(82% 0.025 272);
+  --shadow-copilot-shell: -12px 14px 40px -14px oklch(20% 0.02 268 / 0.18), 0 2px 10px -4px oklch(20% 0.02 268 / 0.08);
+  --surface-copilot-head: linear-gradient(180deg, oklch(96.8% 0.016 272) 0%, oklch(99% 0.003 265) 100%);
+  --surface-copilot-composer: oklch(97.6% 0.004 265);
+  --surface-copilot-msg: oklch(96.8% 0.004 265);
+  --surface-copilot-rail: oklch(95.6% 0.005 265);
+  --surface-copilot-pill-active: oklch(100% 0 0);
+
+  --edge-trigger-bg: linear-gradient(155deg, oklch(99.8% 0.002 272), oklch(95.2% 0.018 272));
+  --edge-trigger-ink: oklch(46% 0.15 272);
+  --edge-trigger-border: oklch(78% 0.065 272);
+  --edge-trigger-shadow: 0 6px 18px -6px oklch(24% 0.03 268 / 0.18), 0 1px 4px oklch(24% 0.02 268 / 0.06);
+
+  --scrollbar-thumb: oklch(68% 0.012 265 / 0.48);
+  --scrollbar-thumb-hover: oklch(52% 0.016 265 / 0.72);
 }

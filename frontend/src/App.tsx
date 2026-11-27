@@ -40,6 +40,13 @@ import {
   resolveModelConfigMap,
 } from './domain/modelProfiles';
 import {
+  ThemePreference,
+  applyThemePreference,
+  nextThemePreference,
+  readThemePreference,
+  subscribeSystemTheme,
+} from './stores/theme';
+import {
   DEMO_DATA_CLIENT_ID,
   WorkspaceDataMode,
   claimOp,
@@ -235,6 +242,19 @@ export function App() {
   const [clientId, setClientId] = useState(getOrCreateClientId);
   // 数据面开关：示例（指纹灯熄灭，内置快照只读）/ 使用（指纹灯点亮，本机真实记录）
   const [dataMode, setDataMode] = useState<WorkspaceDataMode>(readDataMode);
+  const [themePref, setThemePref] = useState<ThemePreference>(readThemePreference);
+
+  useEffect(() => {
+    applyThemePreference(themePref);
+    if (themePref !== 'system') return undefined;
+    return subscribeSystemTheme(() => {
+      applyThemePreference('system');
+    });
+  }, [themePref]);
+
+  const handleCycleTheme = useCallback(() => {
+    setThemePref((prev) => nextThemePreference(prev));
+  }, []);
   const [snapshot, setSnapshot] = useState<DemoSnapshotData | null>(null);
   const [snapshotFailed, setSnapshotFailed] = useState(false);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
@@ -2945,6 +2965,8 @@ export function App() {
         dataMode={dataMode}
         onToggleDataMode={handleToggleDataMode}
         onResetDemoData={handleResetDemoData}
+        themePref={themePref}
+        onCycleTheme={handleCycleTheme}
       />
 
       <div className="body-grid is-copilot-floating">

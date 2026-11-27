@@ -2,9 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Fingerprint,
   KeyRound,
+  Monitor,
+  Moon,
+  Sun,
   User,
 } from 'lucide-react';
 import { CareerStage, NavTab, UserPersona } from '../types';
+import { ThemePreference } from '../stores/theme';
 import { WorkspaceDataMode } from '../stores/workspace';
 
 interface TopBarProps {
@@ -24,6 +28,8 @@ interface TopBarProps {
   /** 数据面：demo 展示内置示例记录，usage 展示本机真实记录 */
   dataMode: WorkspaceDataMode;
   onToggleDataMode: () => void;
+  themePref: ThemePreference;
+  onCycleTheme: () => void;
 }
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
@@ -50,6 +56,8 @@ export function TopBar({
   onOpenModelConfig,
   dataMode,
   onToggleDataMode,
+  themePref,
+  onCycleTheme,
 }: TopBarProps) {
   const [panelOpen, setPanelOpen] = useState(false);
   const [copyNotice, setCopyNotice] = useState('');
@@ -299,6 +307,35 @@ export function TopBar({
             </div>
           ) : null}
         </div>
+
+        {/* 三态主题切换：深色 → 浅色 → 跟随系统 */}
+        <button
+          type="button"
+          className="btn btn-ghost btn-icon-only theme-toggle-btn"
+          onClick={onCycleTheme}
+          aria-label={
+            themePref === 'dark'
+              ? '当前深色主题，点击切换到浅色主题'
+              : themePref === 'light'
+                ? '当前浅色主题，点击切换到跟随系统'
+                : '当前跟随系统主题，点击切换到深色主题'
+          }
+          title={
+            themePref === 'dark'
+              ? '深色主题 · 点击切换浅色'
+              : themePref === 'light'
+                ? '浅色主题 · 点击切换跟随系统'
+                : '跟随系统 · 点击切换深色'
+          }
+        >
+          {themePref === 'light' ? (
+            <Sun size={16} aria-hidden="true" />
+          ) : themePref === 'system' ? (
+            <Monitor size={16} aria-hidden="true" />
+          ) : (
+            <Moon size={16} aria-hidden="true" />
+          )}
+        </button>
 
         {/* 数据面开关：全指纹亮起=我的真实记录，暗态=内置示例记录 */}
         <button

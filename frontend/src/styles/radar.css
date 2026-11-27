@@ -252,7 +252,7 @@
   flex-direction: column;
   gap: 10px;
   scrollbar-width: thin;
-  scrollbar-color: oklch(40% 0.018 268 / 0.5) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .radar-feed-list::-webkit-scrollbar {
@@ -264,12 +264,12 @@
 }
 
 .radar-feed-list::-webkit-scrollbar-thumb {
-  background: oklch(40% 0.018 268 / 0.45);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
 }
 
 .radar-feed-list::-webkit-scrollbar-thumb:hover {
-  background: oklch(54% 0.024 268 / 0.72);
+  background: var(--scrollbar-thumb-hover);
 }
 
 .radar-job-card {
@@ -478,7 +478,7 @@
   flex-direction: column;
   gap: var(--space-md);
   scrollbar-width: thin;
-  scrollbar-color: oklch(40% 0.018 268 / 0.5) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .radar-detail-scroll::-webkit-scrollbar {
@@ -490,12 +490,12 @@
 }
 
 .radar-detail-scroll::-webkit-scrollbar-thumb {
-  background: oklch(40% 0.018 268 / 0.45);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
 }
 
 .radar-detail-scroll::-webkit-scrollbar-thumb:hover {
-  background: oklch(54% 0.024 268 / 0.72);
+  background: var(--scrollbar-thumb-hover);
 }
 
 .radar-detail-head {
