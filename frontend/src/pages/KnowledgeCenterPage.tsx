@@ -6,6 +6,8 @@ import { api } from '../api/client';
 import { ExperienceCollectionWorkspace } from '../components/ExperienceCollectionWorkspace';
 import { groupExemplarsByDoc } from '../domain/exemplarDocs';
 import { searchBagu } from '../domain/localRetrieval';
+import { JobRadarPanel } from './JobRadarPanel';
+import { TargetJdPanel } from './TargetJdPanel';
 import { BaguChunk, ExemplarChunk, InterviewSkill, ModelConfigMap, TargetJd } from '../types';
 
 interface KnowledgeCenterPageProps {
@@ -26,7 +28,6 @@ interface KnowledgeCenterPageProps {
   onSelectJd: (id: string) => void;
   onUpdateJdContent: (jdId: string, contentMd: string) => void;
   onDeleteJd: (jdId: string) => void;
-  assetNote?: string;
   onOpenImportAsset: (assetType: '模范简历' | '大厂面经' | '八股文切片' | '目标JD') => void;
   backendLive?: boolean;
   canUseSkillApi?: boolean;
@@ -36,11 +37,15 @@ interface KnowledgeCenterPageProps {
   onSyncEmbeddings?: (scope?: 'all' | 'bagu' | 'exemplars') => void;
   onOpenModelConfig?: () => void;
   modelConfig?: ModelConfigMap;
+  radarDemo?: boolean;
+  resumeText?: string;
+  onAdoptRadarJob?: (input: { title: string; contentMd: string }, navigate: 'resume' | 'interview' | 'none') => void;
+  onNotify?: (message: string) => void;
 }
 
-type AssetTab = 'exemplars' | 'skills' | 'bagu' | 'jd';
+type AssetTab = 'exemplars' | 'skills' | 'bagu' | 'jd' | 'radar';
 
-const IMPORT_LABEL: Record<AssetTab, '模范简历' | '大厂面经' | '八股文切片' | '目标JD'> = {
+const IMPORT_LABEL: Record<Exclude<AssetTab, 'radar'>, '模范简历' | '大厂面经' | '八股文切片' | '目标JD'> = {
   exemplars: '模范简历',
   skills: '大厂面经',
   bagu: '八股文切片',
@@ -65,7 +70,6 @@ export function KnowledgeCenterPage({
   onSelectJd,
   onUpdateJdContent,
   onDeleteJd,
-  assetNote,
   onOpenImportAsset,
   backendLive = false,
   canUseSkillApi = false,
@@ -75,6 +79,10 @@ export function KnowledgeCenterPage({
   onSyncEmbeddings,
   onOpenModelConfig,
   modelConfig,
+  radarDemo = true,
+  resumeText = '',
+  onAdoptRadarJob,
+  onNotify,
 }: KnowledgeCenterPageProps) {
   const [subTab, setSubTab] = useState<AssetTab>('exemplars');
   const [selectedExemplarDocId, setSelectedExemplarDocId] = useState<string>('');
@@ -86,7 +94,6 @@ export function KnowledgeCenterPage({
     null,
   );
   const [expandedBaguId, setExpandedBaguId] = useState<string>(baguChunks[0]?.id ?? '');
-  const [editingJdId, setEditingJdId] = useState<string>('');
 
   // 后端在线时，八股检索优先走 /api/v1/knowledge/search（Hybrid RAG / 服务端 BM25）；离线自动回落本地检索
   useEffect(() => {
@@ -184,6 +191,7 @@ export function KnowledgeCenterPage({
                 ['skills', `面经集 (${skills.length})`],
                 ['bagu', `八股题库 (${baguChunks.length})`],
                 ['jd', `目标 JD (${targetJds.length})`],
+                ['radar', '求职雷达'],
               ] as [AssetTab, string][]
             ).map(([key, label]) => (
               <button
@@ -198,9 +206,10 @@ export function KnowledgeCenterPage({
               </button>
             ))}
           </div>
+          <span className="asset-source-note">内容素材均来源网络</span>
         </div>
 
-        {subTab !== 'skills' ? (
+        {subTab !== 'skills' && subTab !== 'radar' ? (
           <div className="toolbar-group">
             {(subTab === 'bagu' || subTab === 'exemplars') && backendLive ? (() => {
               const targetPending =
@@ -246,16 +255,34 @@ export function KnowledgeCenterPage({
         ) : null}
       </div>
 
+      {subTab === 'radar' ? (
+        <JobRadarPanel
+          demoMode={radarDemo}
+          backendLive={backendLive}
+          resumeText={resumeText}
+          jdTitles={targetJds.map((jd) => jd.title)}
+          onAdoptJob={(input, navigate) => onAdoptRadarJob?.(input, navigate)}
+          notify={(message) => onNotify?.(message)}
+        />
+      ) : null}
+
+      {subTab === 'jd' ? (
+        <div className="jd-shell">
+          <TargetJdPanel
+            targetJds={targetJds}
+            activeJdId={activeJdId}
+            onSelectJd={onSelectJd}
+            onUpdateJdContent={onUpdateJdContent}
+            onDeleteJd={onDeleteJd}
+            onOpenImportAsset={onOpenImportAsset}
+          />
+        </div>
+      ) : null}
+
       {subTab === 'exemplars' ? (
         exemplarDocs.length === 0 ? (
           <div className="page-container">
             <div className="page-inner">
-              {assetNote ? (
-                <div className="risk-banner">
-                  <span className="kv-key">回执</span>
-                  <span>{assetNote}</span>
-                </div>
-              ) : null}
               <div className="empty-state">
                 <strong>暂无模范简历</strong>
                 <button type="button" className="btn btn-primary" onClick={() => onOpenImportAsset('模范简历')}>
@@ -291,13 +318,6 @@ export function KnowledgeCenterPage({
             <div className="bagu-main">
               {activeExemplarDoc ? (
                 <div className="bagu-main-inner">
-                  {assetNote ? (
-                    <div className="risk-banner">
-                      <span className="kv-key">回执</span>
-                      <span>{assetNote}</span>
-                    </div>
-                  ) : null}
-
                   <div className="list-head" style={{ marginBottom: 0 }}>
                     <div className="toolbar-group">
                       <span className="list-head-title">{activeExemplarDoc.docTitle}</span>
@@ -369,7 +389,6 @@ export function KnowledgeCenterPage({
         <ExperienceCollectionWorkspace
           collections={skills}
           defaultJobRole={defaultJobRole}
-          assetNote={assetNote}
           onCreateCollection={onCreateCollection}
           onUpdateCollection={onUpdateCollection}
           onDeleteCollection={onDeleteCollection}
@@ -474,13 +493,6 @@ export function KnowledgeCenterPage({
 
           <div className="bagu-main">
             <div className="bagu-main-inner">
-              {assetNote ? (
-                <div className="risk-banner">
-                  <span className="kv-key">回执</span>
-                  <span>{assetNote}</span>
-                </div>
-              ) : null}
-
               <div className="list-head" style={{ marginBottom: 0 }}>
                 <div className="toolbar-group">
                   <span className="list-head-title">{baguSelection ? baguSelection.category : '全部题目'}</span>
@@ -606,88 +618,7 @@ export function KnowledgeCenterPage({
             </div>
           </div>
         </div>
-      ) : (
-        <div className="page-container">
-          <div className="page-inner">
-            {assetNote ? (
-              <div className="risk-banner">
-                <span className="kv-key">回执</span>
-                <span>{assetNote}</span>
-              </div>
-            ) : null}
-
-          {subTab === 'jd' ? (
-            <>
-              <p className="jd-source-note">内容来源网络，用户可自行导入</p>
-              {targetJds.length === 0 ? (
-                <div className="empty-state">
-                  <span>暂无目标 JD</span>
-                  <button type="button" className="btn btn-primary" onClick={() => onOpenImportAsset('目标JD')}>
-                    <FileUp size={14} aria-hidden="true" />
-                    <span>导入 JD</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="skill-grid">
-                  {targetJds.map((jd) => {
-                    const isActive = jd.id === activeJdId;
-                    const isEditing = editingJdId === jd.id;
-                    return (
-                      <article key={jd.id} className={`surface-panel ${isActive ? 'is-flagged' : ''}`}>
-                        <div className="diff-entry-top">
-                          <div className="toolbar-group">
-                            <span className="diff-section-name">{jd.title}</span>
-                            <span className="chip chip-accent">{jd.jobRole}</span>
-                            {isActive ? <span className="chip chip-success">当前目标</span> : null}
-                          </div>
-                          <div className="toolbar-group">
-                            {!isActive ? (
-                              <button type="button" className="btn" onClick={() => onSelectJd(jd.id)}>
-                                设为目标
-                              </button>
-                            ) : null}
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => setEditingJdId(isEditing ? '' : jd.id)}
-                            >
-                              {isEditing ? '完成' : '编辑'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-icon-only"
-                              aria-label={`删除 JD ${jd.title}`}
-                              onClick={() => onDeleteJd(jd.id)}
-                            >
-                              <Trash2 size={13} aria-hidden="true" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {isEditing ? (
-                          <textarea
-                            id={`jd-${jd.id}`}
-                            aria-label="编辑 JD 正文"
-                            className="textarea"
-                            rows={8}
-                            value={jd.contentMd}
-                            onChange={(e) => onUpdateJdContent(jd.id, e.target.value)}
-                          />
-                        ) : (
-                          <div className="md-compact">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{jd.contentMd}</ReactMarkdown>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          ) : null}
-        </div>
-      </div>
-      )}
+      ) : null}
     </div>
   );
 }

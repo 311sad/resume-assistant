@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
 import {
   api,
@@ -14,6 +14,7 @@ import { AssistantDraft, ResumeWorkspacePage } from './pages/ResumeWorkspacePage
 import { GUIDE_TEXT, PersistentCopilot } from './components/PersistentCopilot';
 import { TopBar } from './components/TopBar';
 import { OnboardingTour } from './onboarding/OnboardingTour';
+import { ReceiptPopup } from './components/ReceiptPopup';
 import { GuideReplayDialog, OnboardingOfferDialog } from './onboarding/OnboardingDialogs';
 import {
   hasOnboardingBeenOffered,
@@ -312,7 +313,13 @@ export function App() {
   const [exemplars, setExemplars] = useState<ExemplarChunk[]>(() => usageSeed().exemplars);
   const [skills, setSkills] = useState<InterviewSkill[]>(() => usageSeed().skills);
   const [baguChunks, setBaguChunks] = useState<BaguChunk[]>(INITIAL_BAGU_CHUNKS);
-  const [assetNote, setAssetNote] = useState('');
+  // 回执统一走弹窗（4 秒自动消失），以自增序号保证重复文案也能重新弹出
+  const [assetNotice, setAssetNotice] = useState<{ id: number; text: string } | null>(null);
+  const assetNoticeSeq = useRef(0);
+  const setAssetNote = useCallback((text: string) => {
+    assetNoticeSeq.current += 1;
+    setAssetNotice({ id: assetNoticeSeq.current, text });
+  }, []);
   const [embeddingSyncing, setEmbeddingSyncing] = useState(false);
   const [embeddingProgressLabel, setEmbeddingProgressLabel] = useState('');
 
@@ -439,7 +446,16 @@ export function App() {
   }, [dataMode, localWriteEnabled, clientId, mistakes]);
 
   useEffect(() => {
-    persistLocal('copilot_sessions', copilotSessions);
+    if (dataMode === 'demo' || !localWriteEnabled) return;
+    const isStreaming = copilotSessions.some((s) => s.messages.some((m) => m.streaming));
+    if (!isStreaming) {
+      persistLocal('copilot_sessions', copilotSessions);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      persistLocal('copilot_sessions', copilotSessions);
+    }, 500);
+    return () => window.clearTimeout(timer);
   }, [dataMode, localWriteEnabled, clientId, copilotSessions]);
 
   useEffect(() => {
@@ -529,6 +545,17 @@ export function App() {
     }
     fn(...args);
   };
+
+  const demoTemplateRecord = useMemo(() => {
+    if (!isDemoReadOnly) return null;
+    const pool = snapshot?.interviewRecords ?? interviewRecords;
+    return (
+      pool.find((r) => r.session.overallScore === 69) ??
+      pool.find((r) => r.session.id === 'sess-9e89aca5cb99') ??
+      pool[0] ??
+      null
+    );
+  }, [isDemoReadOnly, snapshot, interviewRecords]);
 
   /** 指纹按钮 / 引导流程共用的数据面切换；silent 用于引导内部静默切换 */
   const applyDataMode = (next: WorkspaceDataMode, options?: { silent?: boolean }) => {
@@ -2252,6 +2279,29 @@ export function App() {
     }
   };
 
+  const handleAdoptRadarJob = (
+    input: { title: string; contentMd: string },
+    navigate: 'resume' | 'interview' | 'none',
+  ) => {
+    if (isDemoReadOnly) {
+      notifyDemoReadOnly();
+      return;
+    }
+    const existing = targetJds.find((jd) => jd.title === input.title);
+    if (existing) {
+      setActiveJdId(existing.id);
+    } else {
+      handleSaveJd(input.title, input.contentMd, persona.targetRole || undefined);
+    }
+    if (navigate === 'resume') setActiveTab('resume');
+    if (navigate === 'interview') setActiveTab('interview');
+    setAssetNote(
+      existing
+        ? `「${input.title}」已在目标 JD 库，已设为当前靶向 JD`
+        : `已收入目标 JD 库：${input.title}${navigate === 'resume' ? '，可在简历工作台做针对性诊断' : navigate === 'interview' ? '，已切换模拟面试' : ''}`,
+    );
+  };
+
   const handleUpdateJdContent = (jdId: string, contentMd: string) => {
     setTargetJds((prev) => prev.map((jd) => (jd.id === jdId ? { ...jd, contentMd } : jd)));
     if (backendLiveRef.current) {
@@ -2981,7 +3031,6 @@ export function App() {
               onSelectJd={setActiveJdId}
               onUpdateJdContent={guardWrite(handleUpdateJdContent)}
               onDeleteJd={guardWrite(handleDeleteJd)}
-              assetNote={assetNote}
               onOpenImportAsset={guardWrite((assetType) => setImportModalState({ open: true, target: assetType }))}
               backendLive={backendInfo.live}
               canUseSkillApi={canUseApi('resume_analysis')}
@@ -2991,6 +3040,10 @@ export function App() {
               onSyncEmbeddings={guardWrite((scope) => handleSyncKnowledgeEmbeddings(scope ?? 'all', false))}
               onOpenModelConfig={() => setModelModalOpen(true)}
               modelConfig={modelConfig}
+              radarDemo={isDemoReadOnly}
+              resumeText={activeVersion.contentMd}
+              onAdoptRadarJob={handleAdoptRadarJob}
+              onNotify={(message) => setAssetNote(message)}
             />
           ) : null}
 
@@ -3002,21 +3055,23 @@ export function App() {
               targetJd={activeJd}
               jobRole={activeJd?.jobRole ?? persona.targetRole}
               mode={interviewMode}
-              onChangeMode={guardWrite(setInterviewMode)}
+              onChangeMode={setInterviewMode}
               running={interviewRunning}
-              onSetRunning={guardWrite(setInterviewRunning)}
+              onSetRunning={setInterviewRunning}
               questions={interviewQuestions}
-              onUpdateQuestions={guardWrite(setInterviewQuestions)}
+              onUpdateQuestions={setInterviewQuestions}
               session={interviewSession}
-              onStartSession={guardWrite(setInterviewSession)}
-              onSessionStatus={guardWrite((status) =>
-                setInterviewSession((prev) => (prev ? { ...prev, status } : prev)),
-              )}
+              onStartSession={setInterviewSession}
+              onSessionStatus={(status) =>
+                setInterviewSession((prev) => (prev ? { ...prev, status } : prev))
+              }
               launchPreset={launchPreset}
               onOpenKnowledge={() => setActiveTab('knowledge')}
-              backendLive={backendInfo.live}
-              useInterviewerApi={canUseApi('interviewer')}
-              useEvaluatorApi={canUseApi('evaluator')}
+              demoMode={isDemoReadOnly}
+              demoTemplateRecord={demoTemplateRecord}
+              backendLive={!isDemoReadOnly && backendInfo.live}
+              useInterviewerApi={!isDemoReadOnly && canUseApi('interviewer')}
+              useEvaluatorApi={!isDemoReadOnly && canUseApi('evaluator')}
               useTtsApi={!isDemoReadOnly && canUseApi('tts')}
               useAsrApi={!isDemoReadOnly && canUseApi('asr')}
               modelConfig={modelConfig}
@@ -3025,7 +3080,7 @@ export function App() {
                 const synced = await ensureResumeOnServer(activeResume, verId);
                 return synced ? synced.versionId : verId;
               }}
-              onFinishInterview={guardWrite((record) => {
+              onFinishInterview={(record) => {
                 setInterviewSession(record.session);
                 setInterviewQuestions(record.questions);
                 setInterviewRecords((prev) => [
@@ -3035,7 +3090,7 @@ export function App() {
                 setActiveRecordId(record.session.id);
                 setInterviewRunning(false);
                 setActiveTab('evaluation');
-              })}
+              }}
             />
           ) : null}
 
@@ -3254,6 +3309,12 @@ export function App() {
           {modeNotice}
         </div>
       )}
+
+      <ReceiptPopup
+        message={assetNotice?.text ?? ''}
+        token={assetNotice?.id}
+        onClose={() => setAssetNotice(null)}
+      />
     </div>
   );
 }

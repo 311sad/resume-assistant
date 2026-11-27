@@ -34,6 +34,7 @@ import { pairResumeEntries } from '../domain/diff';
 import { countPlaceholders, matchJdKeywords } from '../domain/jdMatch';
 import { localStructureSignals } from '../domain/localAnalysis';
 import { CORE_MODULE_ORDER, countEntries, findEntryFields, getModuleDef, isModuleEnabled } from '../domain/resumeModules';
+import { mergeTargetJdBody, parseTargetJdContent } from '../domain/targetJd';
 import {
   AnalysisMode,
   AnalysisProgressState,
@@ -611,6 +612,8 @@ export function ResumeWorkspacePage({
     return changes;
   }, [compareMode, modules, baseline?.modules]);
   const hasJd = analysisMode === 'jd_targeted' && activeJd !== null;
+  // 结构化目标 JD 只把「岗位描述」露在台账上；公司/城市/薪资等元信息照常参与匹配但不展示
+  const jdBodyText = useMemo(() => parseTargetJdContent(jdContent).bodyMd, [jdContent]);
 
   const pending = suggestions.filter((s) => s.status === 'pending');
   const riskCount = pending.filter((s) => s.riskWarnings.length > 0).length;
@@ -1046,8 +1049,8 @@ export function ResumeWorkspacePage({
                 rows={3}
                 aria-label="目标岗位 JD 内容"
                 placeholder="粘贴目标岗位 JD 原文…"
-                value={jdContent}
-                onChange={(e) => onChangeJdContent(e.target.value)}
+                value={jdBodyText}
+                onChange={(e) => onChangeJdContent(mergeTargetJdBody(jdContent, e.target.value))}
               />
             </div>
           ) : null}

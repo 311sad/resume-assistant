@@ -570,7 +570,17 @@ export const INITIAL_TARGET_JDS: TargetJd[] = [
     id: 'jd:seed:ai-agent-intern',
     jobRole: 'AI Agent 开发',
     title: 'AI Agent 开发实习生（示例引入，用户可自行替换）',
-    contentMd: `岗位：AI Agent 开发实习生
+    contentMd: `# AI Agent 开发实习生
+
+- 公司：示例科技（示例数据，可替换为真实 JD）
+- 城市：北京
+- 批次：实习
+- 学历：本科及以上
+- 薪资：面议
+- 来源：示例数据
+
+## 岗位描述
+
 职责：
 1. 参与企业级 Agent 工作流编排（状态机、Function Calling、Tool Use 边界校验与容错重试）；
 2. 优化多源文档 Hybrid RAG 检索链路（切片策略、BM25 与向量融合排序、Rerank 与防幻觉溯源）；

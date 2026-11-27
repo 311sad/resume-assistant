@@ -13,6 +13,15 @@ import type { ChatMessage, ToolCallItem, ToolDefinition } from '../_shared/llm_r
 import { desensitizeText, renderDesensitizedResumeForLlm } from '../_shared/pii.ts';
 import { buildCopilotPrompt } from '../_shared/prompts.ts';
 import {
+  RADAR_ATTRIBUTION,
+  RADAR_CHANNELS,
+  fetchRadarDetail,
+  fetchRadarPage,
+  getCachedRadarJobs,
+  scoreRadarJobAgainstResume,
+  type RadarJobView,
+} from '../_shared/radar_upstream.ts';
+import {
   findEntry,
   getModuleDef,
   normalizeSections,
@@ -74,6 +83,8 @@ const TOOL_LABELS: Record<string, string> = {
   update_persona: '更新求职画像',
   toggle_exemplar: '启停模范简历',
   propose_resume_diff: '生成简历正文修改 Diff',
+  search_campus_jobs: '检索校招宝岗位并计算简历匹配度',
+  get_campus_job_detail: '查询校招宝岗位详情与笔试考情',
 };
 
 const COPILOT_TOOLS: ToolDefinition[] = [
@@ -261,6 +272,47 @@ const COPILOT_TOOLS: ToolDefinition[] = [
           reason: { type: 'string', description: '简洁修改理由（50-80字以内）' },
         },
         required: ['moduleKey', 'itemId', 'fieldKey', 'suggestedValue', 'reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_campus_jobs',
+      description:
+        '按方向/关键词/城市/批次查询校招宝在招校招与实习岗位（复用本地预热缓存，不消耗额外模型额度），自动按用户当前简历计算匹配度并仅返回 Top 6 精简摘要与原帖链接。',
+      parameters: {
+        type: 'object',
+        properties: {
+          channelId: {
+            type: 'string',
+            enum: ['ai', 'algo', 'backend', 'frontend', 'data', 'qa_ops', 'finance', 'soe', 'chip', 'manufacture', 'product', 'foreign'],
+            description: '可选频道：ai(大模型)/algo(算法)/backend(后端)/frontend(前端)/data(数据)/qa_ops(测开运维)等',
+          },
+          keyword: { type: 'string', description: '可选：自定义岗位或公司关键词（如 Go、React、字节）' },
+          city: { type: 'string', description: '可选：意向城市（如 北京、上海、深圳、杭州）' },
+          batch: {
+            type: 'string',
+            enum: ['实习', '秋招', '春招', '提前批'],
+            description: '可选：招聘批次',
+          },
+          limit: { type: 'number', description: '返回条数，1-8，默认 6' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_campus_job_detail',
+      description: '仅当用户想深入查看某一条具体岗位的完整 JD 要求或公司笔试考情时调用，传入 search_campus_jobs 返回的 jobId。',
+      parameters: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string', description: '校招宝岗位 ID（来自 search_campus_jobs）' },
+          company: { type: 'string', description: '可选：公司名，用于同步查询企业笔试考情' },
+        },
+        required: ['jobId'],
       },
     },
   },
@@ -887,6 +939,162 @@ async function executeCopilotTool(
     return { ok: true, docId: updated.id, title: updated.doc_title, isEnabled: updated.is_enabled };
   }
 
+  if (name === 'search_campus_jobs') {
+    const rawChannel = typeof args.channelId === 'string' ? args.channelId.trim() : '';
+    const keyword = typeof args.keyword === 'string' ? args.keyword.trim() : '';
+    const city = typeof args.city === 'string' ? args.city.trim() : '';
+    const batch = typeof args.batch === 'string' ? args.batch.trim() : '';
+    const limit = Math.max(1, Math.min(8, Number(args.limit ?? 6) || 6));
+
+    const inferChannelFromRole = (role: string): string => {
+      if (/前端|react|vue|客户端|ios|android|鸿蒙/i.test(role)) return 'frontend';
+      if (/后端|java|go|golang|服务端|spring|c\+\+/i.test(role)) return 'backend';
+      if (/算法|nlp|cv|推荐|机器学习/i.test(role)) return 'algo';
+      if (/数据|数仓|flink|spark/i.test(role)) return 'data';
+      if (/测试|测开|运维|sre/i.test(role)) return 'qa_ops';
+      return 'ai';
+    };
+    const channelId =
+      rawChannel && RADAR_CHANNELS.some((c) => c.id === rawChannel)
+        ? rawChannel
+        : keyword
+          ? ''
+          : inferChannelFromRole(defaultJobRole);
+
+    // 0-Token 提取用户当前简历文本用于本地匹配打分
+    let resumeText = defaultJobRole;
+    if (runtimeContext.activeResumeModules) {
+      resumeText = renderDesensitizedResumeForLlm(
+        normalizeSections(runtimeContext.activeResumeModules).modules,
+      ).slice(0, 2400);
+    } else {
+      const resumes = await ctx.services.resumes.list(ctx.clientId);
+      const targetId = runtimeContext.activeResumeId || resumes[0]?.id;
+      if (targetId) {
+        const detail = await ctx.services.resumes.get(ctx.clientId, targetId);
+        const ver = detail?.versions[detail.versions.length - 1];
+        if (ver) {
+          resumeText = renderDesensitizedResumeForLlm(normalizeSections(ver.sections_json).modules).slice(0, 2400);
+        }
+      }
+    }
+
+    let pool: RadarJobView[] = [];
+    let fromCache = false;
+    try {
+      if (!keyword && channelId) {
+        const warm = getCachedRadarJobs({ channelId, batch: batch || undefined, city: city || undefined });
+        if (warm.length > 0) {
+          pool = warm;
+          fromCache = true;
+        } else {
+          const pageRes = await fetchRadarPage({
+            channelId,
+            batch: batch || undefined,
+            city: city || undefined,
+            page: 1,
+          });
+          pool = pageRes.items;
+          fromCache = pageRes.cached;
+        }
+      } else {
+        const pageRes = await fetchRadarPage({
+          search: keyword || undefined,
+          channelId: channelId || undefined,
+          batch: batch || undefined,
+          city: city || undefined,
+          page: 1,
+        });
+        pool = pageRes.items;
+        fromCache = pageRes.cached;
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'RATE_LIMITED') {
+        const fallbackWarm = getCachedRadarJobs({
+          channelId: channelId || undefined,
+          batch: batch || undefined,
+          city: city || undefined,
+        });
+        if (fallbackWarm.length > 0) {
+          pool = fallbackWarm;
+          fromCache = true;
+        } else {
+          return {
+            ok: false,
+            rateLimited: true,
+            retryAfterSeconds: (err.detail as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds ?? 7,
+            message: err.message,
+          };
+        }
+      } else {
+        return { ok: false, error: err instanceof Error ? err.message : '查询校招宝岗位失败' };
+      }
+    }
+
+    const filtered = pool.filter((job) => {
+      if (batch && !job.batch.includes(batch)) return false;
+      if (city && !job.city.includes(city) && job.city !== '全国') return false;
+      return true;
+    });
+
+    const scored = filtered
+      .map((job) => {
+        const match = scoreRadarJobAgainstResume(resumeText, job);
+        return { job, match };
+      })
+      .sort((a, b) => {
+        if (b.match.score !== a.match.score) return b.match.score - a.match.score;
+        if (Number(b.job.jdAvailable) !== Number(a.job.jdAvailable)) {
+          return Number(b.job.jdAvailable) - Number(a.job.jdAvailable);
+        }
+        return (b.job.publishDate || '').localeCompare(a.job.publishDate || '');
+      });
+
+    return {
+      ok: true,
+      source: RADAR_ATTRIBUTION,
+      cached: fromCache,
+      channelId: channelId || 'search',
+      totalMatched: scored.length,
+      items: scored.slice(0, limit).map(({ job, match }) => ({
+        jobId: job.id,
+        company: job.company,
+        title: job.title,
+        city: job.city,
+        batch: job.batch,
+        deadline: job.deadline || '见原帖',
+        daysLeft: job.daysLeft,
+        jdAvailable: job.jdAvailable,
+        matchScore: match.score,
+        matchedTags: match.matched.slice(0, 5),
+        missingTags: match.missing.slice(0, 4),
+        sourceUrl: job.sourceUrl,
+      })),
+    };
+  }
+
+  if (name === 'get_campus_job_detail') {
+    const jobId = typeof args.jobId === 'string' ? args.jobId.trim() : '';
+    const company = typeof args.company === 'string' ? args.company.trim() : '';
+    if (!jobId) return { ok: false, error: '缺少必填参数 jobId' };
+    try {
+      const detail = await fetchRadarDetail(jobId, company || undefined);
+      return {
+        ok: true,
+        source: RADAR_ATTRIBUTION,
+        jobId: detail.upstreamId,
+        cached: detail.cached,
+        jdAvailable: detail.jdAvailable,
+        jdExcerpt: detail.jdContentMd ? detail.jdContentMd.slice(0, 1200) : '',
+        jdNote: detail.jdNote,
+        techTags: detail.techTags,
+        examInsight: detail.examInsight,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '拉取岗位详情失败' };
+    }
+  }
+
   return { ok: false, error: `未知工具：${name}` };
 }
 
@@ -938,9 +1146,10 @@ async function* runAgenticCopilotStream(input: {
       '2. 读取简历时优先用 get_active_resume 获取当前工作台正在使用的版本；读取 JD 时用 get_active_jd；读取模型配置时用 get_current_models；读取面试与考试复盘用 get_interview_evaluations；\n' +
       '3. 当用户要求修改、重写或润色简历正文某处内容时，先调用 get_active_resume 获取 structure 里的真实 moduleKey / itemId / fieldKey / bulletIndex，再调用 propose_resume_diff 发起修改 Diff（需要改多处时可连续调用多次）；严禁声称已直接写入简历，应告知用户已在下方生成 Diff 卡片等待其点击采纳；\n' +
       '4. 回答专业八股/原理问题时，优先调用 search_bagu 检索用户题库并给出出处；\n' +
-      '5. 执行写操作前若缺少 ID，先调查询工具拿到真实 ID 再调用写工具；未调用写工具绝不可声称已完成修改；\n' +
-      '6. 不支持删除简历/错题/面经集等高危操作，若用户要求删除请引导其在对应页面确认操作；\n' +
-      '7. 回答简洁直接，给清晰结论与真实数据。',
+      '5. 当用户要求推荐校招/实习岗位、查询近期在招机会或某企业笔试考情时，调用 search_campus_jobs（自动结合用户当前简历算好匹配度，仅看摘要省 Token）；仅当用户追问具体某岗详情时再调 get_campus_job_detail；推荐岗位必须原样附上每条 sourceUrl 链接并在文末注明「数据来源：校招宝（https://xiaozhaobao.com.cn）」；\n' +
+      '6. 执行写操作前若缺少 ID，先调查询工具拿到真实 ID 再调用写工具；未调用写工具绝不可声称已完成修改；\n' +
+      '7. 不支持删除简历/错题/面经集等高危操作，若用户要求删除请引导其在对应页面确认操作；\n' +
+      '8. 回答简洁直接，给清晰结论与真实数据。',
   };
 
   const messages: ChatMessage[] = [
@@ -953,20 +1162,53 @@ async function* runAgenticCopilotStream(input: {
   ];
 
   let usedTools = false;
+  let needParagraphBreak = false;
 
   for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
-    let res;
+    let stepText = '';
+    let stepToolCalls: ToolCallItem[] = [];
+    let stepEngine: 'stub' | 'openai_compatible' = 'openai_compatible';
+    let streamedInStep = false;
+
     try {
-      res = await ctx.llm.chat({
-        stage: 'copilot',
-        messages,
-        tools: COPILOT_TOOLS,
-        toolChoice: 'auto',
-        meta: { kind: 'copilot', message, persona, context: rawContext },
-      });
+      if (typeof ctx.llm.chatStreamWithTools === 'function') {
+        const eventStream = ctx.llm.chatStreamWithTools({
+          stage: 'copilot',
+          messages,
+          tools: COPILOT_TOOLS,
+          toolChoice: 'auto',
+          meta: { kind: 'copilot', message, persona, context: rawContext },
+        });
+        for await (const evt of eventStream) {
+          if (evt.type === 'delta' && evt.text) {
+            if (needParagraphBreak) {
+              yield `data: ${JSON.stringify({ delta: '\n\n' })}\n\n`;
+              needParagraphBreak = false;
+            }
+            streamedInStep = true;
+            stepText += evt.text;
+            yield `data: ${JSON.stringify({ delta: evt.text })}\n\n`;
+          } else if (evt.type === 'done') {
+            if (evt.text && !stepText) stepText = evt.text;
+            stepToolCalls = evt.toolCalls ?? [];
+            stepEngine = evt.engine;
+          }
+        }
+      } else {
+        const res = await ctx.llm.chat({
+          stage: 'copilot',
+          messages,
+          tools: COPILOT_TOOLS,
+          toolChoice: 'auto',
+          meta: { kind: 'copilot', message, persona, context: rawContext },
+        });
+        stepText = res.text || '';
+        stepToolCalls = res.toolCalls ?? [];
+        stepEngine = res.engine;
+      }
     } catch (err) {
-      // 若上游模型/中转站不支持 tools 参数，首步自动降级回普通流式对话，不阻断用户提问
-      if (step === 0 && !usedTools) {
+      // 若上游模型/中转站不支持 tools 参数（且本轮尚未吐字），首步自动降级回普通流式对话，不阻断用户提问
+      if (step === 0 && !usedTools && !streamedInStep) {
         const fallbackStream = ctx.llm.chatStream({
           stage: 'copilot',
           messages: buildCopilotPrompt(
@@ -984,23 +1226,26 @@ async function* runAgenticCopilotStream(input: {
       throw err;
     }
 
-    const calls = res.toolCalls?.slice(0, MAX_TOOL_CALLS_PER_STEP) ?? [];
-    if (res.engine === 'stub' || calls.length === 0) {
+    const calls = stepToolCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
+    if (stepEngine === 'stub' || calls.length === 0) {
       for (const action of pendingActions) {
         yield `data: ${JSON.stringify({ action })}\n\n`;
       }
-      const finalText = res.text || '已完成处理。';
-      for (let i = 0; i < finalText.length; i += 18) {
-        yield `data: ${JSON.stringify({ delta: finalText.slice(i, i + 18) })}\n\n`;
+      if (!streamedInStep) {
+        const finalText = stepText || '已完成处理。';
+        for (let i = 0; i < finalText.length; i += 18) {
+          yield `data: ${JSON.stringify({ delta: finalText.slice(i, i + 18) })}\n\n`;
+        }
       }
       yield 'data: [DONE]\n\n';
       return;
     }
 
     usedTools = true;
+    if (streamedInStep) needParagraphBreak = true;
     messages.push({
       role: 'assistant',
-      content: res.text || null,
+      content: stepText || null,
       tool_calls: calls,
     });
 
@@ -1113,6 +1358,7 @@ export async function chatCopilot(ctx: HandlerCtx): Promise<ApiResponse> {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive',
+      'x-accel-buffering': 'no',
     },
     body: null,
     stream,

@@ -12,6 +12,8 @@ import {
   PracticeFlag,
   QuestionEvalResult,
   QuestionStyle,
+  RadarDetail,
+  RadarPage,
   ResumeModules,
   TargetJd,
   UserPersona,
@@ -46,13 +48,15 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: ApiErrorCode;
   readonly retryable: boolean;
+  readonly detail?: unknown;
 
-  constructor(status: number, code: ApiErrorCode, message: string, retryable: boolean) {
+  constructor(status: number, code: ApiErrorCode, message: string, retryable: boolean, detail?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.retryable = retryable;
+    this.detail = detail;
   }
 }
 
@@ -166,10 +170,11 @@ interface RequestOptions {
 
 async function parseError(res: Response): Promise<ApiError> {
   let raw: {
-    error?: { code?: string; message?: string; retryable?: boolean };
+    error?: { code?: string; message?: string; retryable?: boolean; detail?: unknown };
     code?: string;
     message?: string;
     retryable?: boolean;
+    detail?: unknown;
   } = {};
   try {
     raw = (await res.json()) as typeof raw;
@@ -190,7 +195,7 @@ async function parseError(res: Response): Promise<ApiError> {
     typeof errObj.retryable === 'boolean'
       ? errObj.retryable
       : code === 'LLM_TIMEOUT' || code === 'RATE_LIMITED' || code === 'NETWORK_ERROR';
-  return new ApiError(res.status, code, errObj.message ?? `请求失败（HTTP ${res.status}）`, retryable);
+  return new ApiError(res.status, code, errObj.message ?? `请求失败（HTTP ${res.status}）`, retryable, errObj.detail);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -552,6 +557,24 @@ export const api = {
       }),
     remove: (id: string, opId: string) =>
       requestJson<{ deleted: boolean }>(`/target_jds/${encodeURIComponent(id)}`, { method: 'DELETE', opId }),
+  },
+  radar: {
+    list: (params: { channel?: string; q?: string; batch?: string; city?: string; page?: number }) => {
+      const qs = new URLSearchParams();
+      if (params.channel) qs.set('channel', params.channel);
+      if (params.q) qs.set('q', params.q);
+      if (params.batch) qs.set('batch', params.batch);
+      if (params.city) qs.set('city', params.city);
+      if (params.page) qs.set('page', String(params.page));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return requestJson<RadarPage>(`/radar/jobs${suffix}`);
+    },
+    refresh: (params: { channel?: string; q?: string; batch?: string; city?: string; page?: number }) =>
+      requestJson<RadarPage>('/radar/refresh', { method: 'POST', body: params }),
+    detail: (upstreamId: string, company: string) =>
+      requestJson<RadarDetail>(
+        `/radar/jobs/${encodeURIComponent(upstreamId)}?company=${encodeURIComponent(company)}`,
+      ),
   },
   resumes: {
     list: () =>

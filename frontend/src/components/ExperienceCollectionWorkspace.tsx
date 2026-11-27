@@ -22,11 +22,11 @@ import {
   extractOriginalQuestions,
 } from '../domain/experienceCollection';
 import { InterviewExperiencePost, InterviewSkill, ModelConfigMap } from '../types';
+import { ReceiptPopup } from './ReceiptPopup';
 
 interface ExperienceCollectionWorkspaceProps {
   collections: InterviewSkill[];
   defaultJobRole: string;
-  assetNote?: string;
   onCreateCollection: (input: { name: string; company: string; jobRole: string }) => string;
   onUpdateCollection: (next: InterviewSkill) => void;
   onDeleteCollection: (id: string) => void;
@@ -41,7 +41,6 @@ interface ExperienceCollectionWorkspaceProps {
 export function ExperienceCollectionWorkspace({
   collections,
   defaultJobRole,
-  assetNote,
   onCreateCollection,
   onUpdateCollection,
   onDeleteCollection,
@@ -324,19 +323,13 @@ export function ExperienceCollectionWorkspace({
     setNewQuestionDrafts((prev) => ({ ...prev, [postId]: '' }));
   };
 
-  const activeBanner = localNotice || assetNote;
+  const receipt = <ReceiptPopup message={localNotice} onClose={() => setLocalNotice('')} />;
 
   if (collections.length === 0) {
     return (
+      <>
       <div className="page-container">
         <div className="page-inner">
-          {activeBanner ? (
-            <div className="risk-banner">
-              <span className="kv-key">回执</span>
-              <span>{activeBanner}</span>
-            </div>
-          ) : null}
-
           <div className="empty-state">
             <strong>暂无面经集</strong>
             {creating ? (
@@ -399,10 +392,13 @@ export function ExperienceCollectionWorkspace({
           </div>
         </div>
       </div>
+      {receipt}
+      </>
     );
   }
 
   return (
+    <>
     <div className="bagu-split">
       <aside className="bagu-sidebar" aria-label="面经集清单">
         <div className="exp-sidebar-top">
@@ -533,13 +529,6 @@ export function ExperienceCollectionWorkspace({
       <div className="bagu-main">
         {active ? (
           <div className="bagu-main-inner">
-            {activeBanner ? (
-              <div className="risk-banner">
-                <span className="kv-key">回执</span>
-                <span>{activeBanner}</span>
-              </div>
-            ) : null}
-
             <div className="list-head" style={{ marginBottom: 0 }}>
               <div className="toolbar-group">
                 <span className="list-head-title">{active.name}</span>
@@ -1087,5 +1076,7 @@ export function ExperienceCollectionWorkspace({
         ) : null}
       </div>
     </div>
+    {receipt}
+    </>
   );
 }

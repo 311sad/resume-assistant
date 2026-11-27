@@ -44,6 +44,7 @@ import {
   updateSkill,
 } from './handlers/knowledge.ts';
 import { createTargetJd, deleteTargetJd, listTargetJds, updateTargetJd } from './handlers/target_jds.ts';
+import { getRadarJob, listRadarJobs, refreshRadarJobs } from './handlers/radar.ts';
 import {
   analyzeResumeGlobal,
   analyzeResumeSection,
@@ -129,6 +130,10 @@ const ROUTES: RouteDef[] = [
   { method: 'POST', pattern: '/target_jds', handler: createTargetJd, requireClientId: true, note: '引入目标 JD' },
   { method: 'PUT', pattern: '/target_jds/:id', handler: updateTargetJd, requireClientId: true, note: '更新目标 JD' },
   { method: 'DELETE', pattern: '/target_jds/:id', handler: deleteTargetJd, requireClientId: true, note: '软删除目标 JD' },
+
+  { method: 'GET', pattern: '/radar/jobs', handler: listRadarJobs, requireClientId: true, note: '求职雷达列表（校招宝频道/搜索 + 6h 共享缓存）' },
+  { method: 'GET', pattern: '/radar/jobs/:id', handler: getRadarJob, requireClientId: true, note: '点击按需拉取完整 JD 与企业笔试考情' },
+  { method: 'POST', pattern: '/radar/refresh', handler: refreshRadarJobs, requireClientId: true, note: '手动刷新当前查询第 1 页（仍守 6.5s 上游间隔）' },
 
   { method: 'GET', pattern: '/resumes', handler: listResumes, requireClientId: true, note: '简历列表' },
   { method: 'POST', pattern: '/resumes', handler: createResume, requireClientId: true, note: '创建简历与 v1 版本' },

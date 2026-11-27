@@ -29,6 +29,12 @@ import {
   stripReferenceAnswer,
 } from '../../functions/_shared/prompts.ts';
 import { chunkBaguMarkdown } from '../../functions/_shared/bagu_chunker.ts';
+import { ApiError } from '../../functions/_shared/http.ts';
+import {
+  __resetRadarCache,
+  fetchRadarDetail,
+  fetchRadarPage,
+} from '../../functions/_shared/radar_upstream.ts';
 import {
   LOCAL_SENTENCE_TRANSFORMERS_URL,
   createLlmRouter,
@@ -2556,6 +2562,374 @@ check(
       evalSkipRes,
     },
   );
+}
+
+// ── 求职雷达：上游归一化、噪声过滤、页缓存与轻通道详情 ──
+{
+  __resetRadarCache();
+  const originalFetch = globalThis.fetch;
+  let jobsCalls = 0;
+  let rateLimited = false;
+  const jobRow = (over: Record<string, unknown>) => ({
+    id: '1001',
+    company: '淘天集团',
+    position: '大模型应用开发实习生',
+    city: '杭州',
+    batch: '日常实习',
+    industry: '互联网',
+    salary: '300-500/天',
+    exam: '无笔试',
+    days_left: 5,
+    jd_available: true,
+    publish_date: '2026-11-25',
+    tags: ['大模型'],
+    url: 'https://xiaozhaobao.com.cn/job/1001?ref=api&utm_source=api',
+    summary: '基于 RAG 与 Agent 的应用开发',
+    ...over,
+  });
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/api/open/v1/jobs?')) {
+      jobsCalls += 1;
+      if (rateLimited) {
+        return new Response(JSON.stringify({ retry_after_seconds: 9 }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          _meta: { total: 2597, page: 1, size: 50, has_more: true },
+          results: [jobRow({}), jobRow({ id: '1002', position: '客服专员' })],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/api/open/v1/jobs/1001')) {
+      return new Response(
+        JSON.stringify({
+          result: { jd: '# 岗位职责\n\n负责 RAG 与 Agent 编排', jd_available: true, jd_note: '', position_list: [] },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/exam-insights')) {
+      return new Response(JSON.stringify({ result: { total: 3, categories: ['行测'], papers: ['2025 校招笔试'] } }), {
+        status: 200,
+      });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const page1 = await fetchRadarPage({ channelId: 'ai' });
+    const page1Again = await fetchRadarPage({ channelId: 'ai' });
+    check(
+      '求职雷达列表归一化、噪声过滤且外链保留 ref',
+      page1.items.length === 1 &&
+        page1.items[0].id === '1001' &&
+        page1.items[0].sourceUrl.includes('ref=api') &&
+        page1.items[0].techTags.includes('大模型') &&
+        page1.upstreamTotal === 2597 &&
+        page1.hasMore === true,
+      { itemCount: page1.items.length, item: page1.items[0] },
+    );
+    check('求职雷达页缓存命中后不再请求上游', page1Again.cached === true && jobsCalls === 1, { jobsCalls });
+
+    const detail = await fetchRadarDetail('1001', '淘天集团');
+    const detailAgain = await fetchRadarDetail('1001', '淘天集团');
+    check(
+      '求职雷达详情拉取 JD 与笔试考情并回填技术标签',
+      detail.jdAvailable &&
+        detail.jdContentMd.includes('RAG') &&
+        detail.techTags.includes('RAG') &&
+        detail.examInsight?.total === 3 &&
+        detail.examInsight?.categories[0] === '行测' &&
+        detailAgain.cached === true,
+      { detail },
+    );
+
+    __resetRadarCache();
+    rateLimited = true;
+    let rateErr: unknown = null;
+    try {
+      await fetchRadarPage({ channelId: 'algo' });
+    } catch (err) {
+      rateErr = err;
+    }
+    const rateApiErr = rateErr instanceof ApiError ? rateErr : null;
+    check(
+      '求职雷达 429 映射为 RATE_LIMITED 并透出 retryAfterSeconds',
+      rateApiErr?.code === 'RATE_LIMITED' &&
+        (rateApiErr?.detail as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds === 9,
+      { rateErr },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    __resetRadarCache();
+  }
+}
+
+// 27. llm_router.chatStreamWithTools + copilot 真流式 SSE（工具调用分片拼装 + 增量逐字吐出）
+{
+  const originalFetch = globalThis.fetch;
+  let fetchCallCount = 0;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    fetchCallCount += 1;
+    const reqBody = JSON.parse(String(init?.body ?? '{}')) as { stream?: boolean; tools?: unknown[] };
+    check('chatStreamWithTools 向上游发送 stream=true 且携带 tools', reqBody.stream === true && Array.isArray(reqBody.tools), {
+      reqBody,
+    });
+    const encoder = new TextEncoder();
+    const frames =
+      fetchCallCount === 1
+        ? [
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_stream_1","type":"function","function":{"name":"list_mistakes","arguments":""}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"status\\":\\""}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"unmastered\\"}"}}]}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]
+        : [
+            'data: {"choices":[{"delta":{"content":"已为你核对"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"错题本，"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"当前共 1 条待攻克。"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const f of frames) controller.enqueue(encoder.encode(f));
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const toolStreamRouter = createLlmRouter(
+      {
+        mode: 'real',
+        baseUrl: 'https://mock-upstream.local/v1',
+        apiKey: 'sk-unit-test',
+        models: { default: 'mock-deepseek' },
+        requestTimeoutMs: 10_000,
+      },
+      {},
+      { chat: new Map(), embed: new Map() },
+    );
+    const streamRes = await chatCopilot({
+      req: {
+        method: 'POST',
+        path: '/copilot/chat',
+        query: {},
+        headers: {},
+        body: { message: '帮我查一下还有哪些错题没掌握' },
+        params: {},
+      },
+      clientId: 'unit-stream-copilot',
+      interviewMode: 'practice',
+      llm: toolStreamRouter,
+      services: copilotServices,
+    });
+    const rawFrames: string[] = [];
+    if (streamRes.stream) {
+      for await (const frame of streamRes.stream) rawFrames.push(frame);
+    }
+    const deltaFrames = rawFrames
+      .filter((f) => f.includes('"delta"'))
+      .map((f) => JSON.parse(f.replace(/^data:\s*/, '').trim()).delta as string);
+    const hasToolStart = rawFrames.some((f) => f.includes('"tool_start"') && f.includes('list_mistakes'));
+    const hasToolEnd = rawFrames.some((f) => f.includes('"tool_end"') && f.includes('list_mistakes'));
+    const hasNoBufferingHeader = streamRes.headers?.['x-accel-buffering'] === 'no';
+    check(
+      '常驻助手真流式 SSE：先分片拼装 tool_calls 执行工具，再逐帧增量吐出 delta',
+      fetchCallCount === 2 &&
+        hasToolStart &&
+        hasToolEnd &&
+        hasNoBufferingHeader &&
+        deltaFrames.length === 3 &&
+        deltaFrames.join('') === '已为你核对错题本，当前共 1 条待攻克。',
+      { fetchCallCount, hasToolStart, hasToolEnd, hasNoBufferingHeader, deltaFrames },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+// 28. 求职雷达常规预热缓存 + 429 克制熔断 + 常驻助手 search_campus_jobs 0-Token 简历匹配
+{
+  const {
+    __resetRadarCache,
+    getCachedRadarJobs,
+    warmupResidentRadarChannels,
+  } = await import('../../functions/_shared/radar_upstream.ts');
+  __resetRadarCache();
+  const originalFetch = globalThis.fetch;
+  let radarHttpCalls = 0;
+  let mode429 = false;
+  let llmStep = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, _init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('xiaozhaobao.com.cn/api/open/v1/jobs')) {
+      radarHttpCalls += 1;
+      if (mode429) {
+        return new Response(JSON.stringify({ retry_after_seconds: 5 }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'Retry-After': '5' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          _meta: { total: 2, has_more: false },
+          results: [
+            {
+              id: 'b201',
+              company: '字节跳动',
+              position: 'Go 后端开发实习生',
+              city: '北京',
+              batch: '实习',
+              industry: '互联网',
+              jd_available: true,
+              publish_date: '2026-11-26',
+              tags: ['Go', 'Redis', 'Kafka'],
+              url: 'https://xiaozhaobao.com.cn/job/b201?ref=api',
+              summary: '负责高并发 Go 微服务、Redis 与 Kafka 研发',
+            },
+            {
+              id: 'b202',
+              company: '某游戏厂',
+              position: 'iOS 客户端实习生',
+              city: '北京',
+              batch: '实习',
+              industry: '游戏',
+              jd_available: false,
+              publish_date: '2026-11-26',
+              tags: ['iOS'],
+              url: 'https://xiaozhaobao.com.cn/job/b202?ref=api',
+              summary: '负责 iOS 客户端页面开发',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    // Mock Copilot LLM：第 1 步调用 search_campus_jobs，第 2 步总结输出
+    llmStep += 1;
+    const encoder = new TextEncoder();
+    const frames =
+      llmStep === 1
+        ? [
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_job_1","type":"function","function":{"name":"search_campus_jobs","arguments":"{\\"channelId\\":\\"backend\\",\\"city\\":\\"北京\\"}"}}]}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]
+        : [
+            'data: {"choices":[{"delta":{"content":"结合你的简历推荐字节跳动 Go 后端实习生。"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const f of frames) controller.enqueue(encoder.encode(f));
+        controller.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } });
+  }) as typeof fetch;
+
+  try {
+    const warmReport = await warmupResidentRadarChannels({ channelIds: ['backend'], max429Retries: 0 });
+    const cachedBackend = getCachedRadarJobs({ channelId: 'backend' });
+    check(
+      '雷达常规预热成功缓存 backend 频道且可零延迟读取',
+      warmReport.succeeded === 1 && cachedBackend.length === 2 && radarHttpCalls === 1,
+      { warmReport, cachedLen: cachedBackend.length, radarHttpCalls },
+    );
+
+    const jobRouter = createLlmRouter(
+      {
+        mode: 'real',
+        baseUrl: 'https://mock-upstream.local/v1',
+        apiKey: 'sk-unit-test',
+        models: { default: 'mock-deepseek' },
+        requestTimeoutMs: 10_000,
+      },
+      {},
+      { chat: new Map(), embed: new Map() },
+    );
+    const jobCopRes = await chatCopilot({
+      req: {
+        method: 'POST',
+        path: '/copilot/chat',
+        query: {},
+        headers: {},
+        body: {
+          message: '结合我简历推荐北京后端实习岗位',
+          context: {
+            activeResumeModules: {
+              schemaVersion: 2,
+              modules: [
+                {
+                  moduleKey: 'skills',
+                  enabled: true,
+                  entries: [{ id: 's1', moduleKey: 'skills', title: '技能', fields: { group: '后端技术', items: '熟悉 Go、Redis、Kafka 分布式微服务' } }],
+                },
+              ],
+            },
+          },
+        },
+        params: {},
+      },
+      clientId: 'unit-radar-copilot',
+      interviewMode: 'practice',
+      llm: jobRouter,
+      services: copilotServices,
+    });
+    const frames: string[] = [];
+    if (jobCopRes.stream) {
+      for await (const f of jobCopRes.stream) frames.push(f);
+    }
+    const toolEndFrame = frames.find((f) => f.includes('"tool_end"') && f.includes('search_campus_jobs')) ?? '';
+    const toolEndPayload = toolEndFrame
+      ? JSON.parse(JSON.parse(toolEndFrame.replace(/^data:\s*/, '').trim()).tool_end.result)
+      : null;
+    check(
+      '常驻助手 search_campus_jobs 命中预热缓存（0 额外上游请求）、按简历 0-Token 排序且保留 ref 与署名',
+      radarHttpCalls === 1 &&
+        toolEndPayload?.cached === true &&
+        toolEndPayload?.source?.includes('校招宝') &&
+        toolEndPayload?.items?.[0]?.jobId === 'b201' &&
+        toolEndPayload?.items?.[0]?.matchScore > toolEndPayload?.items?.[1]?.matchScore &&
+        String(toolEndPayload?.items?.[0]?.sourceUrl ?? '').includes('ref=api'),
+      { radarHttpCalls, first: toolEndPayload?.items?.[0], second: toolEndPayload?.items?.[1] },
+    );
+
+    // 验证连续 2 次 429 触发熔断，不继续打第 3 个频道
+    __resetRadarCache();
+    mode429 = true;
+    // 用短暂 key 路径避免等待 6.5s，仅测熔断逻辑
+    const prevXzbKey = process.env.XZB_API_KEY;
+    process.env.XZB_API_KEY = 'unit-test-key';
+    try {
+      const broken = await warmupResidentRadarChannels({
+        channelIds: ['frontend', 'backend', 'ai'],
+        max429Retries: 0,
+      });
+      check(
+        '雷达预热连续 2 次 429 立即熔断，停止请求剩余频道',
+        broken.circuitBroken === true && broken.attempted === 2 && broken.succeeded === 0,
+        broken,
+      );
+    } finally {
+      if (prevXzbKey === undefined) delete process.env.XZB_API_KEY;
+      else process.env.XZB_API_KEY = prevXzbKey;
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    __resetRadarCache();
+  }
 }
 
 console.log(failures === 0 ? '[unit] 全部通过' : `[unit] ${failures} 项未通过`);

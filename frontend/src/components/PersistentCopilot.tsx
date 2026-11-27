@@ -639,18 +639,32 @@ export function PersistentCopilot({
               ? '示例模式仅支持浏览，点击右上角指纹切到使用模式即可对话'
               : isStrictLocked
                 ? '实战模式仅可询问操作步骤…'
-                : '深挖项目细节、追问原理或询问用法…'
+                : 'Enter 发送，Ctrl+Enter 换行 · 深挖经历、追问原理或推荐岗位…'
           }
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onFocus={() => onComposerFocusChange?.(true)}
           onBlur={() => onComposerFocusChange?.(false)}
           onKeyDown={(e) => {
-            if (readOnly) return;
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            if (readOnly || e.key !== 'Enter') return;
+            // 中文输入法选词按回车时不触发发送或额外换行
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.ctrlKey || e.metaKey) {
               e.preventDefault();
-              handleSubmit();
+              const el = e.currentTarget;
+              const start = el.selectionStart ?? input.length;
+              const end = el.selectionEnd ?? input.length;
+              const next = `${input.slice(0, start)}\n${input.slice(end)}`;
+              setInput(next);
+              requestAnimationFrame(() => {
+                el.selectionStart = start + 1;
+                el.selectionEnd = start + 1;
+              });
+              return;
             }
+            if (e.shiftKey) return;
+            e.preventDefault();
+            handleSubmit();
           }}
         />
         <div className="action-row" style={{ justifyContent: 'space-between' }}>

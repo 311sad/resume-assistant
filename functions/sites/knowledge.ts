@@ -251,9 +251,8 @@ export function createKnowledgeRepo(db: DataClient): KnowledgePort {
   return {
     async listBaguForSearch({ clientId, jobRole, withEmbeddings, limit }) {
       await ensureSeed();
-      const columns = withEmbeddings
-        ? BAGU_COLUMNS
-        : 'id, client_id, job_role, category, title, content_md, source_doc, storage_key, embedding_dim';
+      // 平台查询器的 select 列表不接受逗号后空格，统一复用无空格列常量
+      const columns = withEmbeddings ? BAGU_COLUMNS : BAGU_SCAN_COLUMNS;
       const cap = Math.min(limit ?? SEARCH_CANDIDATE_CAP, SEARCH_CANDIDATE_CAP);
       const rows = (await readScopedAll('knowledge_bagu_chunks', columns, clientId, (query) =>
         query.eq('job_role', jobRole),

@@ -6,6 +6,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createDispatcher } from '../../functions/dispatch.ts';
 import type { ApiRequest, ApiResponse, UploadedFile } from '../../functions/_shared/http.ts';
+import { startRadarAutoCache } from '../../functions/_shared/radar_upstream.ts';
 import { createDb } from './db.ts';
 import { createServices } from './services.ts';
 
@@ -102,6 +103,7 @@ async function write(res: ServerResponse, out: ApiResponse): Promise<void> {
       connection: 'keep-alive',
       ...(out.headers ?? {}),
     });
+    res.flushHeaders();
     for await (const frame of out.stream) {
       if (res.destroyed || res.writableEnded) break;
       res.write(frame);
@@ -159,6 +161,7 @@ async function bootstrap(): Promise<void> {
   server.listen(port, '127.0.0.1', () => {
     console.log(`[server] http://127.0.0.1:${port}${API_PREFIX} · LLM_MODE=${process.env.LLM_MODE ?? 'stub'} · 八股切片 ${total} 块`);
     if (total === 0) console.log('[server] 知识中心为空库：先跑 npm run seed');
+    startRadarAutoCache({ log: (msg) => console.log(msg) });
   });
 }
 

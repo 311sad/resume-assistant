@@ -5,8 +5,10 @@
 
 import { createDatabaseClient } from './_qoder/backend.mjs';
 import * as storageModule from './_qoder/storage.mjs';
+import { setRadarPersistentCache } from './_shared/radar_upstream.ts';
 import { createDispatcher } from './dispatch.ts';
 import type { DataClient } from './sites/db.ts';
+import { createRadarCache } from './sites/radar_cache.ts';
 import { createSitesServices } from './sites/services.ts';
 import type { PlatformStorage } from './sites/storage.ts';
 import { createWebHandler } from './web_adapter.ts';
@@ -20,9 +22,11 @@ const platform = storageModule as unknown as StorageModule;
 const platformStorage = platform.storage ?? platform.createStorageClient?.();
 if (!platformStorage) throw new Error('platform storage module unavailable');
 
-const handle = createWebHandler(
-  createDispatcher(createSitesServices({ db: createDatabaseClient() as unknown as DataClient, storage: platformStorage })),
-);
+const db = createDatabaseClient() as unknown as DataClient;
+// 雷达页/详情缓存落托管库：换实例或冷启动后仍可命中，不再重复拉校招宝
+setRadarPersistentCache(createRadarCache(db));
+
+const handle = createWebHandler(createDispatcher(createSitesServices({ db, storage: platformStorage })));
 
 Deno.serve(async (request: Request): Promise<Response> => {
   try {

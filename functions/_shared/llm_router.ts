@@ -441,6 +441,10 @@ export interface StubRegistry {
   embed: Map<LlmStage, StubEmbedGenerator>;
 }
 
+export type ChatStreamEvent =
+  | { type: 'delta'; text: string }
+  | { type: 'done'; text: string; toolCalls?: ToolCallItem[]; engine: 'stub' | 'openai_compatible' };
+
 export interface LlmRouter {
   mode: 'stub' | 'real';
   resolve(stage: LlmStage): ResolvedStage;
@@ -449,6 +453,8 @@ export interface LlmRouter {
   chat(req: ChatRequest): Promise<ChatResponse>;
   /** 真 SSE 流式对话：使用模式直连上游 stream=true 实时吐字，展示模式按短片模拟 */
   chatStream(req: ChatRequest): AsyncIterable<string>;
+  /** 支持 Tool Calling 的真 SSE 流式对话：实时吐出 delta.content 并增量拼装 delta.tool_calls */
+  chatStreamWithTools?(req: ChatRequest): AsyncIterable<ChatStreamEvent>;
   embed(req: EmbedRequest): Promise<EmbedResponse>;
   /** 语音合成：OpenAI 兼容 /audio/speech，百炼 Qwen-TTS 走原生接口并回拉音频 */
   speak(req: SpeakRequest): Promise<SpeakResponse>;
@@ -819,7 +825,7 @@ export function createLlmRouter(
             retryable: res.status >= 500,
           });
         }
-        const ct = res.headers.get('content-type') ?? '';
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
         if (!res.body || !ct.includes('text/event-stream')) {
           const json = (await res.json().catch(() => ({}))) as {
             choices?: { message?: { content?: string } }[];
@@ -857,6 +863,266 @@ export function createLlmRouter(
         if (err instanceof LlmError) throw err;
         if ((err as Error)?.name === 'AbortError') {
           throw new LlmError('LLM_TIMEOUT', `流式模型调用超时`, { status: 504 });
+        }
+        throw new LlmError('LLM_UPSTREAM_ERROR', `流式模型调用失败：${(err as Error)?.message ?? String(err)}`, {
+          status: 502,
+          retryable: true,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    async *chatStreamWithTools(req) {
+      const resolved = resolve(req.stage);
+      const timeoutMs = req.timeoutMs ?? env.requestTimeoutMs;
+      const isLocalHttp = isLocalHttpUrl(resolved.baseUrl);
+      const hasClientReady =
+        Boolean(resolved.baseUrl && resolved.model) && (resolved.keySource === 'request' || isLocalHttp);
+
+      if (env.mode === 'stub' && !hasClientReady) {
+        const gen = stubs.chat.get(req.stage) ?? stubs.chat.get('default');
+        if (!gen) {
+          throw new LlmError('LLM_CONFIG_INVALID', `槽位 ${req.stage} 未注册确定性 stub 生成器`, { status: 500 });
+        }
+        const text = gen(req, resolved);
+        for (let i = 0; i < text.length; i += 18) {
+          yield { type: 'delta', text: text.slice(i, i + 18) };
+        }
+        yield { type: 'done', text, engine: 'stub' };
+        return;
+      }
+
+      const key = clientKeyFor(req.stage, clientConfig, env, resolved);
+      if (!resolved.baseUrl || !resolved.model || (!key && !isLocalHttp)) {
+        throw new LlmError(
+          'LLM_CONFIG_INVALID',
+          `槽位 ${req.stage} 缺少 baseUrl / model / API Key，无法发起流式模型调用`,
+          { status: 400 },
+        );
+      }
+      guardDefaultKeyRate(resolved);
+
+      const slot =
+        req.stage === 'default' || clientConfig[req.stage]?.enabledOverride
+          ? clientConfig[req.stage]
+          : clientConfig.default;
+      const tokenParam = slot?.params?.tokenParam === 'max_completion_tokens' ? 'max_completion_tokens' : 'max_tokens';
+      const configuredMaxTokens = Number(slot?.params?.maxTokens ?? 0);
+      const maxTokens =
+        req.maxTokens ?? (Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0 ? configuredMaxTokens : undefined);
+      const configuredTopP = Number(slot?.params?.topP);
+      const streamEnabled = slot?.params?.stream !== false;
+
+      const payload: Record<string, unknown> = {
+        model: resolved.model,
+        messages: req.messages,
+        temperature: req.temperature ?? resolved.temperature,
+        stream: streamEnabled,
+      };
+      if (Number.isFinite(configuredTopP) && configuredTopP >= 0 && configuredTopP < 1) {
+        payload.top_p = configuredTopP;
+      }
+      if (maxTokens) payload[tokenParam] = maxTokens;
+      if (req.tools && req.tools.length > 0) {
+        payload.tools = req.tools;
+        if (req.toolChoice) payload.tool_choice = req.toolChoice;
+      }
+      const disableThinking = shouldDisableThinking(resolved.model, resolved.baseUrl);
+      if (disableThinking) payload.enable_thinking = false;
+
+      const url = `${trimSlash(resolved.baseUrl)}/chat/completions`;
+      if (!streamEnabled) {
+        let json: {
+          choices?: { message?: { content?: string | null; tool_calls?: ToolCallItem[] } }[];
+        };
+        try {
+          json = (await post(url, key, payload, Math.max(timeoutMs, 45_000))) as typeof json;
+        } catch (err) {
+          const retryable =
+            disableThinking &&
+            err instanceof LlmError &&
+            err.code === 'LLM_UPSTREAM_ERROR' &&
+            /\b400\b/.test(err.message) &&
+            /enable_thinking/i.test(err.message);
+          if (!retryable) throw err;
+          delete payload.enable_thinking;
+          json = (await post(url, key, payload, Math.max(timeoutMs, 45_000))) as typeof json;
+        }
+        const msg = json.choices?.[0]?.message;
+        const text = typeof msg?.content === 'string' ? msg.content : '';
+        const toolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0 ? msg.tool_calls : undefined;
+        if (text) yield { type: 'delta', text };
+        yield { type: 'done', text, ...(toolCalls ? { toolCalls } : {}), engine: 'openai_compatible' };
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000));
+      try {
+        const reqHeaders: Record<string, string> = { 'content-type': 'application/json' };
+        if (key) reqHeaders.authorization = `Bearer ${key}`;
+        let res = await fetch(url, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        if (res.status === 400 && disableThinking) {
+          const errText = await res.text().catch(() => '');
+          if (/enable_thinking/i.test(errText)) {
+            delete payload.enable_thinking;
+            res = await fetch(url, {
+              method: 'POST',
+              headers: reqHeaders,
+              body: JSON.stringify(payload),
+              signal: controller.signal,
+            });
+          } else {
+            throw new LlmError('LLM_UPSTREAM_ERROR', `上游模型返回 400：${errText.slice(0, 300)}`, {
+              status: 502,
+            });
+          }
+        }
+        if (res.status === 429) throw new LlmError('RATE_LIMITED', '上游模型限流', { status: 429, retryable: true });
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          throw new LlmError('LLM_UPSTREAM_ERROR', `上游模型返回 ${res.status}：${detail}`, {
+            status: 502,
+            retryable: res.status >= 500,
+          });
+        }
+
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.body || !ct.includes('text/event-stream')) {
+          const json = (await res.json().catch(() => ({}))) as {
+            choices?: { message?: { content?: string | null; tool_calls?: ToolCallItem[] } }[];
+          };
+          const msg = json.choices?.[0]?.message;
+          const text = typeof msg?.content === 'string' ? msg.content : '';
+          const toolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0 ? msg.tool_calls : undefined;
+          if (text) yield { type: 'delta', text };
+          yield { type: 'done', text, ...(toolCalls ? { toolCalls } : {}), engine: 'openai_compatible' };
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let fullText = '';
+        const toolCallAcc = new Map<number, { id: string; name: string; arguments: string }>();
+
+        const processLine = (rawLine: string): string => {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) return '';
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') return '';
+          try {
+            const parsed = JSON.parse(data) as {
+              choices?: Array<{
+                delta?: {
+                  content?: string | null;
+                  tool_calls?: Array<{
+                    index?: number;
+                    id?: string;
+                    function?: { name?: string; arguments?: string };
+                  }>;
+                };
+                message?: {
+                  content?: string | null;
+                  tool_calls?: Array<{
+                    id?: string;
+                    function?: { name?: string; arguments?: string };
+                  }>;
+                };
+              }>;
+            };
+            const choice = parsed.choices?.[0];
+            if (!choice) return '';
+            const deltaCalls = choice.delta?.tool_calls;
+            if (Array.isArray(deltaCalls)) {
+              for (let i = 0; i < deltaCalls.length; i += 1) {
+                const tc = deltaCalls[i];
+                const idx = typeof tc.index === 'number' && Number.isFinite(tc.index) ? tc.index : i;
+                const entry = toolCallAcc.get(idx) ?? { id: '', name: '', arguments: '' };
+                if (typeof tc.id === 'string' && tc.id) entry.id = tc.id;
+                if (typeof tc.function?.name === 'string' && tc.function.name) entry.name += tc.function.name;
+                if (typeof tc.function?.arguments === 'string' && tc.function.arguments) {
+                  entry.arguments += tc.function.arguments;
+                }
+                toolCallAcc.set(idx, entry);
+              }
+            } else if (Array.isArray(choice.message?.tool_calls)) {
+              for (let i = 0; i < choice.message.tool_calls.length; i += 1) {
+                const tc = choice.message.tool_calls[i];
+                toolCallAcc.set(i, {
+                  id: tc.id || `call_${i}`,
+                  name: tc.function?.name ?? '',
+                  arguments: tc.function?.arguments ?? '{}',
+                });
+              }
+            }
+            const textChunk =
+              typeof choice.delta?.content === 'string'
+                ? choice.delta.content
+                : typeof choice.message?.content === 'string'
+                  ? choice.message.content
+                  : '';
+            return textChunk;
+          } catch {
+            // 忽略非 JSON 心跳帧
+            return '';
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const tail of buffer.split(/\r?\n/)) {
+                const chunk = processLine(tail);
+                if (chunk) {
+                  fullText += chunk;
+                  yield { type: 'delta', text: chunk };
+                }
+              }
+            }
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const chunk = processLine(rawLine);
+            if (chunk) {
+              fullText += chunk;
+              yield { type: 'delta', text: chunk };
+            }
+          }
+        }
+
+        const toolCalls: ToolCallItem[] = [...toolCallAcc.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .filter(([, item]) => item.name.trim().length > 0)
+          .map(([idx, item]) => ({
+            id: item.id || `call_${idx}`,
+            type: 'function' as const,
+            function: {
+              name: item.name.trim(),
+              arguments: item.arguments.trim() || '{}',
+            },
+          }));
+
+        yield {
+          type: 'done',
+          text: fullText,
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          engine: 'openai_compatible',
+        };
+      } catch (err) {
+        if (err instanceof LlmError) throw err;
+        if ((err as Error)?.name === 'AbortError') {
+          throw new LlmError('LLM_TIMEOUT', '流式模型调用超时', { status: 504 });
         }
         throw new LlmError('LLM_UPSTREAM_ERROR', `流式模型调用失败：${(err as Error)?.message ?? String(err)}`, {
           status: 502,

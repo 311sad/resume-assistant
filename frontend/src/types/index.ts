@@ -297,6 +297,75 @@ export interface TargetJd {
 }
 
 /* --------------------------------------------------------------------------
+ * 求职雷达：校招宝岗位流（列表摘要 + 点击按需 JD），0 LLM 调用
+ * ------------------------------------------------------------------------ */
+
+export type RadarChannelMode = 'resident' | 'ondemand';
+
+export interface RadarChannel {
+  id: string;
+  label: string;
+  mode: RadarChannelMode;
+}
+
+export interface RadarJob {
+  id: string;
+  company: string;
+  parentCompany: string;
+  companyType: string;
+  industry: string;
+  title: string;
+  batch: string;
+  city: string;
+  education: string;
+  gradYear: string;
+  salary: string;
+  exam: string;
+  publishDate: string;
+  deadline: string;
+  daysLeft: number | null;
+  jdAvailable: boolean;
+  techTags: string[];
+  sourceUrl: string;
+  summary: string;
+}
+
+export interface RadarPage {
+  queryKey: string;
+  channelId: string;
+  mode: RadarChannelMode | 'search';
+  label: string;
+  items: RadarJob[];
+  total: number;
+  upstreamTotal: number;
+  page: number;
+  hasMore: boolean;
+  fetchedAt: string;
+  cached: boolean;
+  queue: { cooling: boolean; retryAfterMs: number };
+  attribution: string;
+}
+
+export interface RadarExamInsight {
+  total: number;
+  categories: string[];
+  papers: string[];
+}
+
+export interface RadarDetail {
+  upstreamId: string;
+  jdAvailable: boolean;
+  jdContentMd: string;
+  jdNote: string;
+  positionList: string[];
+  techTags: string[];
+  examInsight: RadarExamInsight | null;
+  fetchedAt: string;
+  cached: boolean;
+  attribution: string;
+}
+
+/* --------------------------------------------------------------------------
  * 模拟面试：会话四态 + 代码级追问硬熔断
  * ------------------------------------------------------------------------ */
 
