@@ -60,6 +60,14 @@ export const ONBOARDING_STEPS: OnboardingStep[] = [
     body: '拖动高亮的分割线即可调整三栏比例，双击它一键均分；不常看的模块也可以先收起，把空间留给正在改的部分。',
   },
   {
+    id: 'resume-style',
+    tab: 'resume',
+    target: '[data-tour="resume-style"]',
+    placement: 'bottom',
+    title: '模板与纸面，随手切换',
+    body: '预览栏右上角的模板按钮内置 5 套版式（大厂 ATS、国内校招、现代网格等）；再配合「标准/紧凑」密度与「白纸 A4」纸面，投递前切到白纸更接近打印效果。',
+  },
+  {
     id: 'analyze',
     tab: 'resume',
     target: '[data-tour="analyze"]',

@@ -1451,6 +1451,9 @@ export function ModelConfigModal({
             vendors.length === 0 ? (
               <div className="empty-state">
                 <strong>暂未添加模型</strong>
+                <p className="pane-note">
+                  未配置模型 API Key 时，简历分析、模拟面试、复盘批改与面试助手会自动降级为兜底模式（本地规则引擎），结果仅供参考。
+                </p>
                 <div className="action-row">
                   <button
                     type="button"

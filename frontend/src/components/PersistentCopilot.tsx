@@ -54,6 +54,8 @@ interface PersistentCopilotProps {
   onClose?: () => void;
   readOnly?: boolean;
   onOpenGuide?: () => void;
+  /** 未配置模型 API Key / 后端离线时的降级提示条 */
+  degradeNotice?: string | null;
   /** 语音输入：需后端 ASR 槽位已配置 */
   voiceModelConfig?: ModelConfigMap | null;
   useAsrApi?: boolean;
@@ -61,7 +63,7 @@ interface PersistentCopilotProps {
 }
 
 const GUIDE_TEXT =
-  '1. 顶栏可调整求职画像与模型配置；\n2. 在「知识资产」管理模范简历、面经策略、八股切片与目标 JD；\n3. 在「简历工作台」编辑六大模块并逐条采纳修改建议；\n4. 在「模拟面试」作答交卷后，于「复盘批改」溯源并勾选入错题本。';
+  '1. 顶栏可调整求职画像与模型配置；\n2. 在「知识资产」管理模范简历、面经策略、八股切片与目标 JD；\n3. 在「简历工作台」编辑六大模块、切换模板与纸面，并逐条采纳修改建议；\n4. 在「模拟面试」作答交卷后，于「复盘批改」溯源并勾选入错题本。';
 
 function formatDuration(ms: number): string {
   const safe = Math.max(0, Math.round(ms));
@@ -389,6 +391,7 @@ export function PersistentCopilot({
   onClose,
   readOnly = false,
   onOpenGuide,
+  degradeNotice,
   voiceModelConfig,
   useAsrApi = false,
   asrLanguage = 'auto',
@@ -533,6 +536,13 @@ export function PersistentCopilot({
         <div className="copilot-lock-banner" role="status">
           <Lock size={14} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
           <span>实战考场已锁定专业答疑，仅支持操作引导。</span>
+        </div>
+      ) : null}
+
+      {!isStrictLocked && degradeNotice ? (
+        <div className="copilot-degrade-banner" role="status">
+          <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+          <span>{degradeNotice}</span>
         </div>
       ) : null}
 

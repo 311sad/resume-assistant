@@ -6,6 +6,7 @@ import { GlassSelect } from '../components/GlassSelect';
 import { ReceiptPopup } from '../components/ReceiptPopup';
 import { VoiceInputButton } from '../components/VoiceInputButton';
 import { api, newOpId } from '../api/client';
+import { degradedFeatureNotice } from '../domain/degraded';
 import { collectPostQuestions } from '../domain/experienceCollection';
 import {
   TTS_VOICE_PRESETS,
@@ -700,7 +701,7 @@ export function MockInterviewPage({
         await ensureInterviewerAudio(latestInterviewerTurn(slots[0])?.content);
         setBusyAction('');
         onStartSession(nextSession);
-        setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
+        setNotice(degradedFeatureNotice('模拟面试', '本地模拟引擎', demoMode));
         onUpdateQuestions(slots);
         setCurrentIdx(0);
         setAnswerDraft('');
@@ -744,7 +745,7 @@ export function MockInterviewPage({
       await ensureInterviewerAudio(latestInterviewerTurn(preparedSlots[0])?.content);
       setBusyAction('');
       onStartSession(nextSession);
-      setNotice('展示模式 · 当前由本地模拟引擎驱动（配置模型 API 后切入使用模式）');
+      setNotice(degradedFeatureNotice('模拟面试', '本地模拟引擎', demoMode));
       onUpdateQuestions(preparedSlots);
       setCurrentIdx(0);
       setAnswerDraft('');
@@ -1116,7 +1117,7 @@ export function MockInterviewPage({
     onSessionStatus(result.sessionStatus);
     setNotice(
       result.status === 'ok'
-        ? `展示模式 · 批改完成并已保存面试记录：${result.questions.length} 题，综合 ${overallScore} 分`
+        ? `批改完成并已保存面试记录（本地评分规则 · 兜底模式）：${result.questions.length} 题，综合 ${overallScore} 分`
         : `${result.missingQuestionIds.length} 题缺少判分结果，已标记为 evaluating`,
     );
     onFinishInterview({

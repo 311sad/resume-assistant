@@ -1973,6 +1973,22 @@ body,
   z-index: 2;
 }
 
+.copilot-degrade-banner {
+  margin: var(--space-sm) var(--space-md) 0;
+  padding: var(--space-sm);
+  border-radius: var(--radius-inner);
+  background: var(--color-accent-soft);
+  border: var(--rule-hair) solid var(--color-accent-border);
+  color: var(--color-accent-deep);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-xs);
+  position: relative;
+  z-index: 2;
+}
+
 .copilot-composer {
   position: relative;
   z-index: 2;

@@ -20,6 +20,7 @@ import {
   markOnboardingOffered,
 } from './onboarding/onboardingStore';
 import { applySuggestion, patchLabel } from './domain/diff';
+import { apiKeyMissingNotice, backendOfflineNotice } from './domain/degraded';
 import { belongsToExemplarDoc, buildExemplarImportRows } from './domain/exemplarDocs';
 import { createEmptyCollection, createExperiencePost } from './domain/experienceCollection';
 import { currentQuestionIndex, markCopilotAssist } from './domain/interviewEngine';
@@ -1629,6 +1630,11 @@ export function App() {
     const previous = currentAnalysis?.suggestions ?? [];
 
     if (!canUseApi('resume_analysis')) {
+      setAssetNote(
+        backendLiveRef.current
+          ? apiKeyMissingNotice('简历分析')
+          : backendOfflineNotice('简历分析'),
+      );
       setAnalysisProgress(null);
       window.setTimeout(() => {
         const fresh = analyzeLocally({
@@ -1645,8 +1651,8 @@ export function App() {
         const added = fresh.filter((s) => !keptIds.has(s.id));
         const nextSuggestions = [...kept, ...added];
         const nextNote = added.length
-          ? `展示模式 · 新增 ${added.length} 条本地规则建议（配置模型 API 后自动切入使用模式）`
-          : '展示模式 · 当前可检测规则均已覆盖（配置模型 API 后可启用真实深度诊断）';
+          ? `兜底模式 · 新增 ${added.length} 条本地规则建议（未配置模型 API Key，配置后自动切入使用模式）`
+          : '兜底模式 · 当前可检测规则均已覆盖（未配置模型 API Key，配置后可启用真实深度诊断）';
         const snapshot: VersionAnalysisSnapshot = {
           versionId: currentVer.id,
           analyzedJdId: jd?.id ?? '',
@@ -2069,7 +2075,7 @@ export function App() {
             suggestions: initialSuggestions,
             analysisNote: canUseApi('resume_analysis')
               ? '已导入新版本，点击「重新分析」调用真实模型生成字段级建议'
-              : undefined,
+              : '兜底模式 · 未配置模型 API Key，已用本地规则生成初诊（前往模型配置可启用真实诊断）',
             engine: canUseApi('resume_analysis') ? 'api' : 'demo',
           },
         );
@@ -2128,7 +2134,7 @@ export function App() {
               suggestions: initialSuggestions,
               analysisNote: canUseApi('resume_analysis')
                 ? '已导入新简历，点击「重新分析」调用真实模型生成字段级建议'
-                : undefined,
+                : '兜底模式 · 未配置模型 API Key，已用本地规则生成初诊（前往模型配置可启用真实诊断）',
               engine: canUseApi('resume_analysis') ? 'api' : 'demo',
             },
           },
@@ -3289,6 +3295,13 @@ export function App() {
               pinned={copilotPinned}
               onTogglePin={() => setCopilotPinned((v) => !v)}
               readOnly={isDemoReadOnly}
+              degradeNotice={
+                !isDemoReadOnly && !canUseApi('copilot')
+                  ? backendInfo.live
+                    ? apiKeyMissingNotice('面试助手', '本地模板应答')
+                    : backendOfflineNotice('面试助手', '本地模板应答')
+                  : null
+              }
               voiceModelConfig={modelConfig}
               useAsrApi={!isDemoReadOnly && canUseApi('asr')}
               asrLanguage={modelConfig.asr?.enabledOverride ? modelConfig.asr?.params?.asrLang ?? 'auto' : 'auto'}
