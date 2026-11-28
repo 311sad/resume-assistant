@@ -10,6 +10,7 @@ import {
   parseBulletItems,
 } from '../domain/resumeModules';
 import { ResumeEntry, ResumeModuleKey, ResumeModules } from '../types';
+import type { ResumeDensity, ResumePaperMode, ResumeTemplateId } from '../domain/resumeTemplates';
 
 interface ResumeTemplatePreviewProps {
   modules: ResumeModules;
@@ -17,6 +18,9 @@ interface ResumeTemplatePreviewProps {
   baselineModules?: ResumeModules | null;
   highlightedItemId?: string | null;
   flashedItemId?: string | null;
+  template?: ResumeTemplateId;
+  density?: ResumeDensity;
+  paper?: ResumePaperMode;
   onPageCountChange?: (pageCount: number) => void;
 }
 
@@ -251,6 +255,9 @@ export function ResumeTemplatePreview({
   baselineModules,
   highlightedItemId = null,
   flashedItemId = null,
+  template = 'vernier',
+  density = 'standard',
+  paper = 'auto',
   onPageCountChange,
 }: ResumeTemplatePreviewProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -278,7 +285,7 @@ export function ResumeTemplatePreview({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [modules, baselineModules, onPageCountChange]);
+  }, [modules, baselineModules, template, density, onPageCountChange]);
 
   useEffect(() => {
     if (!highlightedItemId || !sheetRef.current) return;
@@ -325,7 +332,14 @@ export function ResumeTemplatePreview({
   }
 
   return (
-    <div ref={sheetRef} className="resume-sheet" aria-label={comparing ? '简历模板版本对比' : '简历模板'}>
+    <div
+      ref={sheetRef}
+      className="resume-sheet"
+      data-template={template}
+      data-density={density}
+      data-paper={paper}
+      aria-label={comparing ? '简历模板版本对比' : '简历模板'}
+    >
       {pageBreakOffsets.map((top, idx) => (
         <div
           key={`pb-${idx}`}

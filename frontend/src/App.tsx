@@ -44,7 +44,7 @@ import {
   applyThemePreference,
   nextThemePreference,
   readThemePreference,
-  subscribeSystemTheme,
+  subscribeAutoTheme,
 } from './stores/theme';
 import {
   DEMO_DATA_CLIENT_ID,
@@ -246,9 +246,9 @@ export function App() {
 
   useEffect(() => {
     applyThemePreference(themePref);
-    if (themePref !== 'system') return undefined;
-    return subscribeSystemTheme(() => {
-      applyThemePreference('system');
+    if (themePref !== 'auto') return undefined;
+    return subscribeAutoTheme(() => {
+      applyThemePreference('auto');
     });
   }, [themePref]);
 

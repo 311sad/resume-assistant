@@ -2,9 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Fingerprint,
   KeyRound,
-  Monitor,
   Moon,
   Sun,
+  SunMoon,
   User,
 } from 'lucide-react';
 import { CareerStage, NavTab, UserPersona } from '../types';
@@ -317,21 +317,21 @@ export function TopBar({
             themePref === 'dark'
               ? '当前深色主题，点击切换到浅色主题'
               : themePref === 'light'
-                ? '当前浅色主题，点击切换到跟随系统'
-                : '当前跟随系统主题，点击切换到深色主题'
+                ? '当前浅色主题，点击切换到昼夜自动'
+                : '当前昼夜自动（07:00-19:00 浅色），点击切换到深色主题'
           }
           title={
             themePref === 'dark'
               ? '深色主题 · 点击切换浅色'
               : themePref === 'light'
-                ? '浅色主题 · 点击切换跟随系统'
-                : '跟随系统 · 点击切换深色'
+                ? '浅色主题 · 点击切换昼夜自动'
+                : '昼夜自动（07:00-19:00 浅色）· 点击切换深色'
           }
         >
           {themePref === 'light' ? (
             <Sun size={16} aria-hidden="true" />
-          ) : themePref === 'system' ? (
-            <Monitor size={16} aria-hidden="true" />
+          ) : themePref === 'auto' ? (
+            <SunMoon size={16} aria-hidden="true" />
           ) : (
             <Moon size={16} aria-hidden="true" />
           )}

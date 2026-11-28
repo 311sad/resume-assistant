@@ -9,7 +9,6 @@ import {
   ChevronRight,
   Circle,
   Code2,
-  Download,
   Eye,
   FilePlus2,
   FileText,
@@ -29,11 +28,17 @@ import { SuggestionHighlightGroups } from '../components/SuggestionHighlightGrou
 import { DualModeMdEditor } from '../components/DualModeMdEditor';
 import { GlassSelect } from '../components/GlassSelect';
 import { ResumeSectionForm } from '../components/ResumeSectionForm';
+import { ResumeExportMenu, ResumeStylePopover } from '../components/ResumeStylePopover';
 import { ResumeTemplatePreview } from '../components/ResumeTemplatePreview';
 import { pairResumeEntries } from '../domain/diff';
 import { countPlaceholders, matchJdKeywords } from '../domain/jdMatch';
 import { localStructureSignals } from '../domain/localAnalysis';
 import { CORE_MODULE_ORDER, countEntries, findEntryFields, getModuleDef, isModuleEnabled } from '../domain/resumeModules';
+import {
+  ResumeStylePrefs,
+  readResumeStylePrefs,
+  writeResumeStylePrefs,
+} from '../domain/resumeTemplates';
 import { mergeTargetJdBody, parseTargetJdContent } from '../domain/targetJd';
 import {
   AnalysisMode,
@@ -533,12 +538,24 @@ export function ResumeWorkspacePage({
   const [previewPages, setPreviewPages] = useState(1);
   const [compareMode, setCompareMode] = useState(false);
   const [baselineId, setBaselineId] = useState(versions[0]?.id ?? '');
-  const [jdExpanded, setJdExpanded] = useState(true);
+  const [stylePrefs, setStylePrefs] = useState<ResumeStylePrefs>(() =>
+    readResumeStylePrefs(activeResume.id),
+  );
+  const [jdExpanded, setJdExpanded] = useState(false);
   const [linkedItemId, setLinkedItemId] = useState<string | null>(null);
   const [flashedItemId, setFlashedItemId] = useState<string | null>(null);
   const [scanPulse, setScanPulse] = useState(false);
   const flashTimerRef = useRef<number | null>(null);
   const scanTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setStylePrefs(readResumeStylePrefs(activeResume.id));
+  }, [activeResume.id]);
+
+  const handleChangeStylePrefs = (next: ResumeStylePrefs) => {
+    setStylePrefs(next);
+    writeResumeStylePrefs(activeResume.id, next);
+  };
 
   const isScanning = analyzing || scanPulse;
 
@@ -832,13 +849,53 @@ export function ResumeWorkspacePage({
     }
 
     if (paneId === 'preview') {
+      const handleExportMarkdown = () => {
+        if (!activeVersion) return;
+        const notice =
+          '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
+        const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
+          type: 'text/markdown;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      const handleExportPdf = () => {
+        if (!activeVersion) return;
+        const needSwitch = compareMode || previewMode !== 'rich';
+        if (compareMode) setCompareMode(false);
+        if (previewMode !== 'rich') setPreviewMode('rich');
+
+        const runPrint = () => {
+          const prevTitle = document.title;
+          document.title = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}`;
+          const restore = () => {
+            document.title = prevTitle;
+            window.removeEventListener('afterprint', restore);
+          };
+          window.addEventListener('afterprint', restore);
+          window.print();
+          window.setTimeout(restore, 1500);
+        };
+
+        if (needSwitch) {
+          requestAnimationFrame(() => requestAnimationFrame(runPrint));
+        } else {
+          runPrint();
+        }
+      };
+
       return (
         <>
           <div className="pane-preview-bar" role="toolbar" aria-label="简历预览操作">
             <div className="pane-preview-bar-group">
               <GlassSelect
                 compact
-                style={{ width: 108 }}
+                style={{ width: 90 }}
                 ariaLabel="切换简历版本"
                 value={activeVersion?.id ?? ''}
                 onChange={onSelectVersion}
@@ -882,7 +939,7 @@ export function ResumeWorkspacePage({
               ) : (
                 <GlassSelect
                   compact
-                  style={{ width: 108 }}
+                  style={{ width: 96 }}
                   ariaLabel="选择对比基准版本"
                   value={baseline?.id ?? ''}
                   onChange={setBaselineId}
@@ -894,7 +951,13 @@ export function ResumeWorkspacePage({
               )}
             </div>
 
-            <div className="pane-preview-bar-group">
+            <div className="pane-preview-bar-group is-actions">
+              <ResumeStylePopover
+                prefs={stylePrefs}
+                onChange={handleChangeStylePrefs}
+                disabled={!compareMode && previewMode === 'md'}
+              />
+
               <button
                 type="button"
                 className="btn btn-compact btn-ghost"
@@ -905,28 +968,11 @@ export function ResumeWorkspacePage({
                 <span>存为新版</span>
               </button>
 
-              <button
-                type="button"
-                className="btn btn-compact btn-ghost"
-                title="导出 Markdown（含 AI 辅助生成标识）"
-                onClick={() => {
-                  if (!activeVersion) return;
-                  const notice =
-                    '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
-                  const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
-                    type: 'text/markdown;charset=utf-8',
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                }}
-              >
-                <Download size={13} aria-hidden="true" />
-                <span>导出</span>
-              </button>
+              <ResumeExportMenu
+                disabled={!activeVersion}
+                onExportPdf={handleExportPdf}
+                onExportMarkdown={handleExportMarkdown}
+              />
             </div>
           </div>
 
@@ -946,6 +992,9 @@ export function ResumeWorkspacePage({
                 baselineModules={baseline?.modules ?? null}
                 highlightedItemId={linkedItemId}
                 flashedItemId={flashedItemId}
+                template={stylePrefs.template}
+                density={stylePrefs.density}
+                paper={stylePrefs.paper}
               />
             </div>
           ) : previewMode === 'rich' ? (
@@ -953,6 +1002,9 @@ export function ResumeWorkspacePage({
               modules={modules}
               highlightedItemId={linkedItemId}
               flashedItemId={flashedItemId}
+              template={stylePrefs.template}
+              density={stylePrefs.density}
+              paper={stylePrefs.paper}
               onPageCountChange={setPreviewPages}
             />
           ) : (
@@ -1554,7 +1606,12 @@ export function ResumeWorkspacePage({
           const isDragGlowLeft = activeResizePair?.rightId === paneId;
 
           return (
-            <div key={paneId} className="canvas-slot-fragment" style={{ flex: `${paneWeights[paneId]} 1 0%` }}>
+            <div
+              key={paneId}
+              className="canvas-slot-fragment"
+              data-pane-id={paneId}
+              style={{ flex: `${paneWeights[paneId]} 1 0%` }}
+            >
               {prevExpandedId ? (
                 <div
                   className={`canvas-splitter ${isSplitterDragging ? 'is-dragging' : ''}`}

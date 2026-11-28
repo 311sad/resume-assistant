@@ -9,10 +9,10 @@
     <script>
       (function () {
         try {
-          var p = localStorage.getItem('vernier_theme_pref') || 'dark';
-          var r = p === 'system'
-            ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
-            : (p === 'light' ? 'light' : 'dark');
+          var raw = localStorage.getItem('vernier_theme_pref') || 'dark';
+          var p = raw === 'system' ? 'auto' : (raw === 'light' || raw === 'auto' ? raw : 'dark');
+          var h = new Date().getHours();
+          var r = p === 'auto' ? (h >= 7 && h < 19 ? 'light' : 'dark') : p;
           document.documentElement.dataset.theme = r;
           document.documentElement.dataset.themePref = p;
         } catch (e) {}
