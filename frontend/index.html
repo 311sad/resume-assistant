@@ -9,8 +9,8 @@
     <script>
       (function () {
         try {
-          var raw = localStorage.getItem('vernier_theme_pref') || 'dark';
-          var p = raw === 'system' ? 'auto' : (raw === 'light' || raw === 'auto' ? raw : 'dark');
+          var raw = localStorage.getItem('vernier_theme_pref') || 'light';
+          var p = raw === 'system' ? 'auto' : (raw === 'light' || raw === 'auto' ? raw : 'light');
           var h = new Date().getHours();
           var r = p === 'auto' ? (h >= 7 && h < 19 ? 'light' : 'dark') : p;
           document.documentElement.dataset.theme = r;

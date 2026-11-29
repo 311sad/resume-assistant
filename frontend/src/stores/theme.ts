@@ -19,7 +19,7 @@ export function readThemePreference(): ThemePreference {
   } catch {
     // ignore storage errors
   }
-  return 'dark';
+  return 'light';
 }
 
 export function resolveTheme(pref: ThemePreference): ResolvedTheme {
