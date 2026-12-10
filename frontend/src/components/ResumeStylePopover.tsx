@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown, Download, FileText, LayoutTemplate, Printer } from 'lucide-react';
+import { Check, ChevronDown, Download, FileDown, FileText, LayoutTemplate } from 'lucide-react';
 import {
   RESUME_TEMPLATES,
   ResumeDensity,
@@ -291,7 +291,7 @@ export function ResumeExportMenu({
                   onExportPdf();
                 }}
               >
-                <Printer size={13} aria-hidden="true" />
+                <FileDown size={13} aria-hidden="true" />
                 <span>导出 PDF</span>
               </button>
               <button

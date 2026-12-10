@@ -11,6 +11,8 @@
   "dependencies": {
     "@lobehub/icons-static-svg": "^1.104.0",
     "diff": "^7.0.0",
+    "html2canvas-pro": "^2.6.6",
+    "jspdf": "^4.2.1",
     "lucide-react": "^0.469.0",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^5.7.284",

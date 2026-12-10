@@ -2095,6 +2095,49 @@ body,
   gap: var(--space-md);
 }
 
+/* 导出/保存前的「待补充占位」体检弹窗 */
+.placeholder-guard-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  color: var(--color-warn);
+}
+
+.placeholder-guard-body p {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.7;
+  color: var(--color-ink-2);
+}
+
+.placeholder-guard-body strong {
+  color: var(--color-warn);
+  font-variant-numeric: tabular-nums;
+}
+
+.placeholder-guard-list {
+  margin: 0;
+  padding: var(--space-xs) var(--space-sm);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  border-radius: var(--radius-inner);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--surface-panel-inset);
+}
+
+.placeholder-guard-list li {
+  padding-left: var(--space-sm);
+  border-left: 2px solid var(--color-warn-border);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--color-ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .dropzone {
   padding: var(--space-lg);
   border: var(--rule-hair) dashed var(--color-rule-strong);
@@ -3608,6 +3651,7 @@ body,
   position: relative;
   container-type: inline-size;
   container-name: resume-sheet;
+  width: 100%;
   max-width: 760px;
   margin-inline: auto;
   padding: var(--sh-pad-y) var(--sh-pad-x);
@@ -7131,14 +7175,9 @@ body,
 }
 
 .copilot-tool-capsule.is-running {
-  border-color: oklch(76% 0.13 172 / 0.62);
-  background:
-    radial-gradient(circle at 0% 50%, oklch(52% 0.12 172 / 0.20) 0%, transparent 56%),
-    linear-gradient(180deg, oklch(22% 0.028 220 / 0.94) 0%, oklch(18% 0.018 268 / 0.94) 100%);
-  box-shadow:
-    0 8px 24px -10px oklch(4% 0.02 268 / 0.88),
-    0 0 20px -6px oklch(74% 0.15 172 / 0.34),
-    inset 0 1px 0 oklch(100% 0 0 / 0.1);
+  border-color: var(--tool-run-border);
+  background: var(--tool-run-bg);
+  box-shadow: var(--tool-run-shadow);
 }
 
 .copilot-tool-capsule-head {
@@ -7158,7 +7197,7 @@ body,
 }
 
 .copilot-tool-capsule-head:hover {
-  background: oklch(30% 0.028 272 / 0.32);
+  background: var(--tool-head-hover);
   color: var(--color-ink);
 }
 
@@ -7177,15 +7216,15 @@ body,
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: oklch(84% 0.08 274);
-  background: oklch(30% 0.048 274 / 0.72);
-  border: var(--rule-hair) solid oklch(58% 0.09 274 / 0.45);
+  color: var(--tool-badge-ink);
+  background: var(--tool-badge-bg);
+  border: var(--rule-hair) solid var(--tool-badge-border);
 }
 
 .copilot-tool-badge.is-running {
-  color: oklch(88% 0.13 172);
-  background: oklch(28% 0.075 172 / 0.78);
-  border-color: oklch(76% 0.14 172 / 0.58);
+  color: var(--tool-run-badge-ink);
+  background: var(--tool-run-badge-bg);
+  border-color: var(--tool-run-badge-border);
 }
 
 .copilot-tool-summary {
@@ -7209,13 +7248,13 @@ body,
   color: var(--color-muted);
   padding: 1px 6px;
   border-radius: 999px;
-  background: oklch(14% 0.015 268 / 0.7);
-  border: var(--rule-hair) solid oklch(32% 0.02 268 / 0.6);
+  background: var(--tool-ms-bg);
+  border: var(--rule-hair) solid var(--tool-ms-border);
 }
 
 .copilot-tool-capsule.is-running .copilot-tool-total-ms {
-  color: oklch(86% 0.11 172);
-  border-color: oklch(60% 0.10 172 / 0.45);
+  color: var(--tool-run-ink);
+  border-color: var(--tool-run-ms-border);
 }
 
 .copilot-tool-chevron,
@@ -7254,7 +7293,7 @@ body,
   flex-direction: column;
   gap: 4px;
   padding: 4px 8px 8px;
-  border-top: var(--rule-hair) solid oklch(34% 0.026 270 / 0.48);
+  border-top: var(--rule-hair) solid var(--tool-divider);
   max-height: 240px;
   overflow-y: auto;
 }
@@ -7262,19 +7301,19 @@ body,
 .copilot-tool-item {
   border-radius: 9px;
   border: var(--rule-hair) solid transparent;
-  background: oklch(16.5% 0.016 268 / 0.72);
+  background: var(--tool-item-bg);
   overflow: hidden;
   transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out);
 }
 
 .copilot-tool-item.is-running {
-  border-color: oklch(68% 0.11 172 / 0.38);
-  background: oklch(20% 0.028 190 / 0.52);
+  border-color: var(--tool-run-item-border);
+  background: var(--tool-run-item-bg);
 }
 
 .copilot-tool-item.is-expanded {
-  border-color: oklch(52% 0.07 274 / 0.48);
-  background: oklch(18% 0.018 268 / 0.95);
+  border-color: var(--tool-item-open-border);
+  background: var(--tool-item-open-bg);
 }
 
 .copilot-tool-row {
@@ -7294,7 +7333,7 @@ body,
 }
 
 .copilot-tool-row:hover {
-  background: oklch(26% 0.025 272 / 0.42);
+  background: var(--tool-item-hover);
   color: var(--color-ink);
 }
 
@@ -7313,7 +7352,7 @@ body,
 }
 
 .copilot-tool-status-ico.is-running {
-  color: oklch(82% 0.14 172);
+  color: var(--tool-run-ink);
 }
 
 .copilot-tool-status-ico.is-done {
@@ -7366,8 +7405,8 @@ body,
   position: relative;
   margin: 0 8px 8px;
   border-radius: 7px;
-  border: var(--rule-hair) solid oklch(30% 0.02 268 / 0.72);
-  background: oklch(12.5% 0.014 268 / 0.94);
+  border: var(--rule-hair) solid var(--tool-result-border);
+  background: var(--tool-result-bg);
 }
 
 .copilot-tool-copy-btn {
@@ -7377,8 +7416,8 @@ body,
   width: 22px;
   height: 22px;
   border-radius: 6px;
-  border: var(--rule-hair) solid oklch(36% 0.025 270 / 0.7);
-  background: oklch(20% 0.018 268 / 0.9);
+  border: var(--rule-hair) solid var(--tool-copy-border);
+  background: var(--tool-copy-bg);
   color: var(--color-muted);
   display: inline-flex;
   align-items: center;
@@ -7389,8 +7428,8 @@ body,
 
 .copilot-tool-copy-btn:hover {
   color: var(--color-ink);
-  border-color: oklch(62% 0.09 274 / 0.6);
-  background: oklch(26% 0.03 272 / 0.95);
+  border-color: var(--tool-copy-hover-border);
+  background: var(--tool-copy-hover-bg);
 }
 
 .copilot-tool-result-pre {
@@ -7401,7 +7440,7 @@ body,
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
   line-height: 1.5;
-  color: oklch(84% 0.02 260);
+  color: var(--tool-result-ink);
   white-space: pre-wrap;
   word-break: break-word;
 }

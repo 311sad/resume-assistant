@@ -12,6 +12,33 @@ import {
 export const PLACEHOLDER_MARK = '[待补充真实数值]';
 const LOOSE_PLACEHOLDER_RE = /\[待补充[^\]]*\]/g;
 
+export interface PlaceholderScanResult {
+  count: number;
+  snippets: string[];
+}
+
+/** 导出/保存前的占位体检：带方括号的 [待补充…] 与裸写的「待补充真实数值」都算 */
+export function scanPlaceholders(markdown: string, snippetLimit = 3): PlaceholderScanResult {
+  if (!markdown) return { count: 0, snippets: [] };
+  const hitRe = /\[待补充[^\]]*\]|待补充真实数值/g;
+  const count = (markdown.match(hitRe) ?? []).length;
+  if (count === 0) return { count: 0, snippets: [] };
+  const lineRe = /\[待补充[^\]]*\]|待补充真实数值/;
+  const snippets: string[] = [];
+  for (const raw of markdown.split(/\r?\n/)) {
+    if (snippets.length >= snippetLimit) break;
+    if (!lineRe.test(raw)) continue;
+    const line = raw
+      .replace(/^[#>\-*\s]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!line) continue;
+    const clipped = line.length > 72 ? `${line.slice(0, 72)}…` : line;
+    if (!snippets.includes(clipped)) snippets.push(clipped);
+  }
+  return { count, snippets };
+}
+
 export const CORE_MODULE_ORDER: CoreModuleKey[] = [
   'basic_info',
   'education',

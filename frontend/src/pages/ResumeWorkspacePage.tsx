@@ -30,10 +30,20 @@ import { GlassSelect } from '../components/GlassSelect';
 import { ResumeSectionForm } from '../components/ResumeSectionForm';
 import { ResumeExportMenu, ResumeStylePopover } from '../components/ResumeStylePopover';
 import { ResumeTemplatePreview } from '../components/ResumeTemplatePreview';
+import { PlaceholderGuardDialog } from '../components/PlaceholderGuardDialog';
+import { exportResumePdf } from '../lib/exportResumePdf';
 import { pairResumeEntries } from '../domain/diff';
 import { countPlaceholders, matchJdKeywords } from '../domain/jdMatch';
 import { localStructureSignals } from '../domain/localAnalysis';
-import { CORE_MODULE_ORDER, countEntries, findEntryFields, getModuleDef, isModuleEnabled } from '../domain/resumeModules';
+import {
+  CORE_MODULE_ORDER,
+  countEntries,
+  findEntryFields,
+  getModuleDef,
+  isModuleEnabled,
+  renderResumeContentMd,
+  scanPlaceholders,
+} from '../domain/resumeModules';
 import {
   ResumeStylePrefs,
   readResumeStylePrefs,
@@ -545,6 +555,13 @@ export function ResumeWorkspacePage({
   const [linkedItemId, setLinkedItemId] = useState<string | null>(null);
   const [flashedItemId, setFlashedItemId] = useState<string | null>(null);
   const [scanPulse, setScanPulse] = useState(false);
+  const [placeholderGuard, setPlaceholderGuard] = useState<{
+    actionLabel: string;
+    count: number;
+    snippets: string[];
+    proceed: () => void;
+  } | null>(null);
+  const [pdfExporting, setPdfExporting] = useState(false);
   const flashTimerRef = useRef<number | null>(null);
   const scanTimerRef = useRef<number | null>(null);
 
@@ -582,6 +599,20 @@ export function ResumeWorkspacePage({
 
   const activeVersion = versions.find((v) => v.id === activeVersionId) ?? versions[versions.length - 1];
   const modules = activeVersion?.modules;
+
+  // 导出/保存前拦截：正文里还带 [待补充…] 或裸写的「待补充真实数值」时先让用户确认
+  const guardPlaceholders = (actionLabel: string, proceed: () => void) => {
+    if (!modules) {
+      proceed();
+      return;
+    }
+    const scan = scanPlaceholders(renderResumeContentMd(modules));
+    if (scan.count === 0) {
+      proceed();
+      return;
+    }
+    setPlaceholderGuard({ actionLabel, count: scan.count, snippets: scan.snippets, proceed });
+  };
 
   // 默认基准为当前版本的上一版；若当前已是首版则回退到下一版，避免自己对比自己
   const defaultBaselineId = useMemo(() => {
@@ -851,42 +882,46 @@ export function ResumeWorkspacePage({
     if (paneId === 'preview') {
       const handleExportMarkdown = () => {
         if (!activeVersion) return;
-        const notice =
-          '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
-        const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
-          type: 'text/markdown;charset=utf-8',
+        guardPlaceholders('导出 Markdown', () => {
+          const notice =
+            '\n\n---\n> AI 生成合成内容标识：本简历部分措辞由 Vernier AI 辅助优化，请核对事实与真实数据后使用。\n';
+          const blob = new Blob([`${activeVersion.contentMd.trim()}${notice}`], {
+            type: 'text/markdown;charset=utf-8',
+          });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
+          a.click();
+          URL.revokeObjectURL(url);
         });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}.md`;
-        a.click();
-        URL.revokeObjectURL(url);
       };
 
       const handleExportPdf = () => {
-        if (!activeVersion) return;
-        const needSwitch = compareMode || previewMode !== 'rich';
-        if (compareMode) setCompareMode(false);
-        if (previewMode !== 'rich') setPreviewMode('rich');
+        if (!activeVersion || pdfExporting) return;
+        guardPlaceholders('导出 PDF', () => {
+          const needSwitch = compareMode || previewMode !== 'rich';
+          if (compareMode) setCompareMode(false);
+          if (previewMode !== 'rich') setPreviewMode('rich');
 
-        const runPrint = () => {
-          const prevTitle = document.title;
-          document.title = `${activeResume.title || 'resume'}-v${activeVersion.versionNo}`;
-          const restore = () => {
-            document.title = prevTitle;
-            window.removeEventListener('afterprint', restore);
+          const run = async () => {
+            setPdfExporting(true);
+            try {
+              await exportResumePdf(`${activeResume.title || 'resume'}-v${activeVersion.versionNo}.pdf`);
+            } catch (error) {
+              console.error('[export-pdf]', error);
+              window.alert('PDF 导出失败，请重试。');
+            } finally {
+              setPdfExporting(false);
+            }
           };
-          window.addEventListener('afterprint', restore);
-          window.print();
-          window.setTimeout(restore, 1500);
-        };
 
-        if (needSwitch) {
-          requestAnimationFrame(() => requestAnimationFrame(runPrint));
-        } else {
-          runPrint();
-        }
+          if (needSwitch) {
+            requestAnimationFrame(() => requestAnimationFrame(() => void run()));
+          } else {
+            void run();
+          }
+        });
       };
 
       return (
@@ -961,7 +996,7 @@ export function ResumeWorkspacePage({
               <button
                 type="button"
                 className="btn btn-compact btn-ghost"
-                onClick={onSaveAsNewVersion}
+                onClick={() => guardPlaceholders('保存', onSaveAsNewVersion)}
                 title="将当前正在编辑的内容保存为一个新版本"
               >
                 <BookmarkPlus size={13} aria-hidden="true" />
@@ -969,7 +1004,7 @@ export function ResumeWorkspacePage({
               </button>
 
               <ResumeExportMenu
-                disabled={!activeVersion}
+                disabled={!activeVersion || pdfExporting}
                 onExportPdf={handleExportPdf}
                 onExportMarkdown={handleExportMarkdown}
               />
@@ -1736,6 +1771,19 @@ export function ResumeWorkspacePage({
         })}
       </div>
       )}
+      {placeholderGuard ? (
+        <PlaceholderGuardDialog
+          count={placeholderGuard.count}
+          snippets={placeholderGuard.snippets}
+          actionLabel={placeholderGuard.actionLabel}
+          onCancel={() => setPlaceholderGuard(null)}
+          onProceed={() => {
+            const proceed = placeholderGuard.proceed;
+            setPlaceholderGuard(null);
+            proceed();
+          }}
+        />
+      ) : null}
     </div>
   );
 }

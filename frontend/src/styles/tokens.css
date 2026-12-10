@@ -139,6 +139,41 @@
   --surface-copilot-rail: oklch(16% 0.016 268 / 0.72);
   --surface-copilot-pill-active: linear-gradient(135deg, oklch(32% 0.065 274 / 0.85) 0%, oklch(24% 0.036 270 / 0.92) 100%);
 
+  /* Tool-call capsule */
+  --tool-head-hover: oklch(30% 0.028 272 / 0.32);
+  --tool-badge-ink: oklch(84% 0.08 274);
+  --tool-badge-bg: oklch(30% 0.048 274 / 0.72);
+  --tool-badge-border: oklch(58% 0.09 274 / 0.45);
+  --tool-ms-bg: oklch(14% 0.015 268 / 0.7);
+  --tool-ms-border: oklch(32% 0.02 268 / 0.6);
+  --tool-divider: oklch(34% 0.026 270 / 0.48);
+  --tool-item-bg: oklch(16.5% 0.016 268 / 0.72);
+  --tool-item-hover: oklch(26% 0.025 272 / 0.42);
+  --tool-item-open-bg: oklch(18% 0.018 268 / 0.95);
+  --tool-item-open-border: oklch(52% 0.07 274 / 0.48);
+  --tool-result-bg: oklch(12.5% 0.014 268 / 0.94);
+  --tool-result-border: oklch(30% 0.02 268 / 0.72);
+  --tool-result-ink: oklch(84% 0.02 260);
+  --tool-copy-bg: oklch(20% 0.018 268 / 0.9);
+  --tool-copy-border: oklch(36% 0.025 270 / 0.7);
+  --tool-copy-hover-bg: oklch(26% 0.03 272 / 0.95);
+  --tool-copy-hover-border: oklch(62% 0.09 274 / 0.6);
+  --tool-run-border: oklch(76% 0.13 172 / 0.62);
+  --tool-run-bg:
+    radial-gradient(circle at 0% 50%, oklch(52% 0.12 172 / 0.2) 0%, transparent 56%),
+    linear-gradient(180deg, oklch(22% 0.028 220 / 0.94) 0%, oklch(18% 0.018 268 / 0.94) 100%);
+  --tool-run-shadow:
+    0 8px 24px -10px oklch(4% 0.02 268 / 0.88),
+    0 0 20px -6px oklch(74% 0.15 172 / 0.34),
+    inset 0 1px 0 oklch(100% 0 0 / 0.1);
+  --tool-run-ink: oklch(86% 0.11 172);
+  --tool-run-ms-border: oklch(60% 0.1 172 / 0.45);
+  --tool-run-badge-ink: oklch(88% 0.13 172);
+  --tool-run-badge-bg: oklch(28% 0.075 172 / 0.78);
+  --tool-run-badge-border: oklch(76% 0.14 172 / 0.58);
+  --tool-run-item-bg: oklch(20% 0.028 190 / 0.52);
+  --tool-run-item-border: oklch(68% 0.11 172 / 0.38);
+
   --edge-trigger-bg: radial-gradient(circle at 28% 30%, oklch(34% 0.09 274 / 0.95) 0%, oklch(24% 0.05 274 / 0.96) 58%, oklch(16% 0.025 268 / 0.98) 100%);
   --edge-trigger-ink: oklch(94% 0.04 274);
   --edge-trigger-border: oklch(76% 0.11 274 / 0.58);
@@ -273,6 +308,40 @@
   --surface-copilot-msg: oklch(96.8% 0.004 265);
   --surface-copilot-rail: oklch(95.6% 0.005 265);
   --surface-copilot-pill-active: oklch(100% 0 0);
+
+  /* Tool-call capsule */
+  --tool-head-hover: oklch(94.8% 0.007 265);
+  --tool-badge-ink: oklch(46% 0.13 272);
+  --tool-badge-bg: oklch(93.5% 0.03 272);
+  --tool-badge-border: oklch(80% 0.055 272);
+  --tool-ms-bg: oklch(95.2% 0.005 265);
+  --tool-ms-border: oklch(87% 0.008 265);
+  --tool-divider: oklch(89% 0.007 265);
+  --tool-item-bg: oklch(96.4% 0.005 265);
+  --tool-item-hover: oklch(93.2% 0.008 265);
+  --tool-item-open-bg: oklch(97.2% 0.006 265);
+  --tool-item-open-border: oklch(80% 0.045 272);
+  --tool-result-bg: oklch(99.2% 0.002 265);
+  --tool-result-border: oklch(88% 0.007 265);
+  --tool-result-ink: oklch(32% 0.02 264);
+  --tool-copy-bg: oklch(97.6% 0.004 265);
+  --tool-copy-border: oklch(88% 0.007 265);
+  --tool-copy-hover-bg: oklch(93.8% 0.008 265);
+  --tool-copy-hover-border: oklch(72% 0.06 272);
+  --tool-run-border: oklch(70% 0.09 172 / 0.55);
+  --tool-run-bg:
+    radial-gradient(circle at 0% 50%, oklch(88% 0.06 172 / 0.45) 0%, transparent 56%),
+    linear-gradient(180deg, oklch(99% 0.006 172) 0%, oklch(97.6% 0.008 180) 100%);
+  --tool-run-shadow:
+    0 6px 18px -10px oklch(30% 0.05 172 / 0.18),
+    0 0 0 1px oklch(76% 0.05 172 / 0.25);
+  --tool-run-ink: oklch(38% 0.1 172);
+  --tool-run-ms-border: oklch(74% 0.07 172);
+  --tool-run-badge-ink: oklch(36% 0.1 172);
+  --tool-run-badge-bg: oklch(92% 0.045 172);
+  --tool-run-badge-border: oklch(74% 0.08 172);
+  --tool-run-item-bg: oklch(96.8% 0.022 172);
+  --tool-run-item-border: oklch(78% 0.07 172 / 0.6);
 
   --edge-trigger-bg: linear-gradient(155deg, oklch(99.8% 0.002 272), oklch(95.2% 0.018 272));
   --edge-trigger-ink: oklch(46% 0.15 272);
